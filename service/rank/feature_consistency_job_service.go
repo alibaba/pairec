@@ -51,6 +51,15 @@ const featureConsistencySkipJobIdKey = "_fcj_skip_job_id_"
 
 var serviceName string
 
+// sampleConsistencyFinalRequest controls how a skip_feature_reply rank_sample job
+// dumps its online features. When enabled (the default), the job is excluded from
+// scoring-time decoration and a dedicated debug_level=103 request is sent for the
+// final returned items after truncation, so the dump covers exactly the delivered
+// batch (including items merged from pipelines). Set SAMPLE_CONSISTENCY_FINAL_REQUEST
+// to false to fall back to decorating the scoring request, whose dump is the rank
+// candidate superset.
+var sampleConsistencyFinalRequest = true
+
 func init() {
 	serviceName = os.Getenv("SERVICE_NAME")
 
@@ -58,6 +67,14 @@ func init() {
 	ss := strings.Split(serviceName, "@")
 	if len(ss) > 1 {
 		serviceName = strings.Join(ss[:len(ss)-1], "")
+	}
+
+	if v := os.Getenv("SAMPLE_CONSISTENCY_FINAL_REQUEST"); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			sampleConsistencyFinalRequest = b
+		} else {
+			log.Warning(fmt.Sprintf("event=parseSampleConsistencyFinalRequest\tvalue=%s\terror=%v\tmsg=invalid SAMPLE_CONSISTENCY_FINAL_REQUEST, keeping default", v, err))
+		}
 	}
 }
 
@@ -156,6 +173,12 @@ func MatchSkipFeatureReplyJob(user *module.User, ctx *context.RecommendContext, 
 	var algoOrder []string
 	for _, job := range jobs {
 		if job == nil || !job.SkipFeatureReply {
+			continue
+		}
+		// In final-request mode rank_sample jobs dump via a dedicated request for
+		// the delivered batch instead, so they must not also decorate the scoring
+		// request (that would land duplicate CSV rows for the same request/item).
+		if job.ModelType == "rank_sample" && sampleConsistencyFinalRequest {
 			continue
 		}
 		if job.Status != common.Feature_Consistency_Job_State_RUNNING {
@@ -285,14 +308,24 @@ func matchEasModelAlgoName(job *model.FeatureConsistencyJob, ctx *context.Recomm
 // task_id is the current run's history id (not JobId): the model service lands CSV
 // under {log_oss_path}/{task_id}/{uuid}.csv, and a per-run unique history id keeps
 // each run's CSVs isolated instead of piling up under a stable JobId directory.
+// For rank_sample jobs the server sets LatestHistoryJobId to the sample JobId, a
+// separate auto-increment sequence from feature-job history ids that shares the
+// same per-model-service dump root, so a "sample_" prefix isolates the namespace
+// (the processor accepts directory names of [A-Za-z0-9._-] up to 128 chars). The
+// compare script's task_id stays the plain numeric JobId; its adaptation mounts
+// the prefixed directory.
 func SkipFeatureReplyMeta(user *module.User, ctx *context.RecommendContext, job *model.FeatureConsistencyJob) map[string]string {
 	scene, _ := ctx.GetParameter("scene").(string)
+	taskId := strconv.Itoa(job.LatestHistoryJobId)
+	if job.ModelType == "rank_sample" {
+		taskId = "sample_" + taskId
+	}
 	return map[string]string{
 		"request_id":   ctx.RecommendId,
 		"user_id":      string(user.Id),
 		"scene":        scene,
 		"request_time": strconv.FormatInt(time.Now().UnixMilli(), 10),
-		"task_id":      strconv.Itoa(job.LatestHistoryJobId),
+		"task_id":      taskId,
 	}
 }
 
@@ -421,6 +454,11 @@ func (r *FeatureConsistencyJobService) LogSampleResult(user *module.User, items 
 				continue
 			}
 
+			if job.SkipFeatureReply && sampleConsistencyFinalRequest {
+				r.logSampleResultFinalRequest(user, items, context, job)
+				continue
+			}
+
 			if r.checkFeatureConsistencyJobForRunning(job, user, items, context) {
 				log.Info(fmt.Sprintf("requestId=%s\tevent=LogSampleResult\tname=%s", context.RecommendId, job.JobName))
 				r.logRankResultToPaiConfigServer(user, items, context, job)
@@ -429,7 +467,98 @@ func (r *FeatureConsistencyJobService) LogSampleResult(user *module.User, items 
 	}
 }
 
+// logSampleResultFinalRequest serves a skip_feature_reply rank_sample job in
+// final-request mode: it samples the job at its own rate and sends one dedicated
+// debug_level=103 scoring request for the final returned items so the model service
+// dumps exactly the delivered batch (pipeline-merged items included). Each job owns
+// its request, so jobs sharing an algo do not contend for a single slot. No backflow
+// is sent: in skip mode the server relay is a no-op and the sample compare script
+// reads the dump, not the backflow table.
+func (r *FeatureConsistencyJobService) logSampleResultFinalRequest(user *module.User, items []*module.Item, context *context.RecommendContext, job *model.FeatureConsistencyJob) {
+	if job.Status != common.Feature_Consistency_Job_State_RUNNING {
+		return
+	}
+	currTime := time.Now().Unix()
+	if currTime < job.StartTime || currTime > job.EndTime {
+		return
+	}
+	if context.Config == nil {
+		return
+	}
+	algoNames := make([]string, 0, len(context.Config.AlgoConfs))
+	for _, algoConfig := range context.Config.AlgoConfs {
+		algoNames = append(algoNames, algoConfig.Name)
+	}
+	algoName := matchEasModelAlgoName(job, context, algoNames)
+	if algoName == "" {
+		return
+	}
+	if !sampleHit(job.SampleRate) {
+		return
+	}
+
+	scene, _ := context.GetParameter("scene").(string)
+	rankConfig := r.findRankConfigByAlgo(scene, context, algoName)
+	if rankConfig.Processor != eas.Eas_Processor_EASYREC {
+		return
+	}
+
+	algoGenerator := CreateAlgoDataGenerator(rankConfig.Processor, rankConfig.ContextFeatures)
+	algoGenerator.SetItemFeatures(rankConfig.ItemFeatures)
+	userFeatures := user.MakeUserFeatures2()
+	for _, item := range items {
+		algoGenerator.AddFeatures(item, item.GetFeatures(), userFeatures)
+	}
+	if !algoGenerator.HasFeatures() {
+		return
+	}
+	pbReq, ok := algoGenerator.GeneratorAlgoData().GetFeatures().(*easyrec.PBRequest)
+	if !ok {
+		return
+	}
+	req := CloneEasyrecRequestWithDebug(pbReq, FeatureConsistencySkipReplyDebugLevel, SkipFeatureReplyMeta(user, context, job))
+	if _, err := algorithm.Run(algoName, req); err != nil {
+		log.Error(fmt.Sprintf("requestId=%s\tevent=logSampleResultFinalRequest\tname=%s\terror=%v", context.RecommendId, job.JobName, err))
+	} else {
+		log.Info(fmt.Sprintf("requestId=%s\tevent=logSampleResultFinalRequest\tname=%s", context.RecommendId, job.JobName))
+	}
+}
+
+// findRankConfigByAlgo resolves the rank config owning the given algo so the
+// dedicated request carries the same processor and feature lists as the online
+// scoring stage: the scene rank config first, then the general rank config.
+func (r *FeatureConsistencyJobService) findRankConfigByAlgo(scene string, context *context.RecommendContext, algoName string) recconf.RankConfig {
+	rankConfig := r.findRankConfig(scene, context)
+	for _, name := range rankConfig.RankAlgoList {
+		if name == algoName {
+			return rankConfig
+		}
+	}
+
+	var generalRankConfig recconf.GeneralRankConfig
+	found := false
+	if context.ExperimentResult != nil {
+		conf := context.ExperimentResult.GetExperimentParams().Get("generalRankConf", "")
+		if conf != "" {
+			d, _ := json.Marshal(conf)
+			if err := json.Unmarshal(d, &generalRankConfig); err == nil {
+				found = true
+			}
+		}
+	}
+	if !found {
+		if conf, ok := recconf.Config.GeneralRankConfs[scene]; ok {
+			generalRankConfig = conf
+		}
+	}
+	return generalRankConfig.RankConf
+}
+
 func (r *FeatureConsistencyJobService) findRankAlgoNames(scene string, context *context.RecommendContext) []string {
+	return r.findRankConfig(scene, context).RankAlgoList
+}
+
+func (r *FeatureConsistencyJobService) findRankConfig(scene string, context *context.RecommendContext) recconf.RankConfig {
 	// find rank config
 	var rankConfig recconf.RankConfig
 	found := false
@@ -448,7 +577,7 @@ func (r *FeatureConsistencyJobService) findRankAlgoNames(scene string, context *
 		}
 	}
 
-	return rankConfig.RankAlgoList
+	return rankConfig
 }
 
 func (r *FeatureConsistencyJobService) logRankResultToPaiConfigServer(user *module.User, items []*module.Item, context *context.RecommendContext, job *model.FeatureConsistencyJob) {
