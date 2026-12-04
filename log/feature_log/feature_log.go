@@ -29,11 +29,24 @@ func FeatureLog(user *module.User, items []*module.Item, context *context.Recomm
 	}
 
 	var featureLogFlag bool
-	if config.Rate == 100 || config.Rate == 0 {
+	// Rate=0 keeps the legacy full-logging semantics unless DebugUsers is set,
+	// in which case only whitelist users are logged
+	if config.Rate == 100 || (config.Rate == 0 && len(config.DebugUsers) == 0) {
 		featureLogFlag = true
 	} else {
-		if rand.Intn(100) < config.Rate {
-			featureLogFlag = true
+		if len(config.DebugUsers) > 0 {
+			for _, uid := range config.DebugUsers {
+				if uid == string(user.Id) {
+					featureLogFlag = true
+					break
+				}
+			}
+		}
+
+		if !featureLogFlag {
+			if rand.Intn(100) < config.Rate {
+				featureLogFlag = true
+			}
 		}
 	}
 	if !featureLogFlag {
