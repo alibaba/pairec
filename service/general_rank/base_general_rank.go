@@ -110,6 +110,9 @@ func (r *BaseGeneralRank) doRankWithAlgo(user *module.User, items []*module.Item
 	algoDataList := make([]rank.IAlgoData, 0)
 	i := 0
 	algoGenerator := rank.CreateAlgoDataGenerator(r.rankConfig.Processor, r.rankConfig.ContextFeatures)
+	if g, ok := algoGenerator.(*rank.EasyrecAlgoDataGenerator); ok {
+		g.SetUserId(string(user.Id))
+	}
 	algoGenerator.SetItemFeatures(r.rankConfig.ItemFeatures)
 
 	userFeatures := user.MakeUserFeatures2()
@@ -149,7 +152,7 @@ func (r *BaseGeneralRank) doRankWithAlgo(user *module.User, items []*module.Item
 		if i%r.rankConfig.BatchCount == 0 {
 			var algoData rank.IAlgoData
 			if context.Debug {
-				algoData = algoGenerator.GeneratorAlgoDataDebugWithLevel(100, map[string]string{"request_id": context.RecommendId})
+				algoData = algoGenerator.GeneratorAlgoDataDebugWithLevel(rank.ResolveDebugLevel(context.DebugLevel), map[string]string{"request_id": context.RecommendId})
 			} else {
 				algoData = algoGenerator.GeneratorAlgoData()
 			}
@@ -160,7 +163,7 @@ func (r *BaseGeneralRank) doRankWithAlgo(user *module.User, items []*module.Item
 	if algoGenerator.HasFeatures() {
 		var algoData rank.IAlgoData
 		if context.Debug {
-			algoData = algoGenerator.GeneratorAlgoDataDebugWithLevel(100, map[string]string{"request_id": context.RecommendId})
+			algoData = algoGenerator.GeneratorAlgoDataDebugWithLevel(rank.ResolveDebugLevel(context.DebugLevel), map[string]string{"request_id": context.RecommendId})
 		} else {
 			algoData = algoGenerator.GeneratorAlgoData()
 		}

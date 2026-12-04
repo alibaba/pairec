@@ -3,6 +3,13 @@ package sort
 import (
 	"errors"
 	"fmt"
+	"math"
+	"math/rand"
+	gosort "sort"
+	"strings"
+	"sync"
+	"time"
+
 	"github.com/alibaba/pairec/v2/abtest"
 	"github.com/alibaba/pairec/v2/context"
 	"github.com/alibaba/pairec/v2/log"
@@ -15,12 +22,6 @@ import (
 	"gonum.org/v1/gonum/floats"
 	"gonum.org/v1/gonum/mat"
 	"gonum.org/v1/gonum/stat"
-	"math"
-	"math/rand"
-	gosort "sort"
-	"strings"
-	"sync"
-	"time"
 )
 
 type SSDSort struct {
@@ -28,6 +29,7 @@ type SSDSort struct {
 	suffixParam          string
 	gamma                float64
 	useSSDStar           bool
+	remainItem           bool
 	mu                   sync.RWMutex
 	embCache             cache.Cache
 	lastTableSuffixParam string
@@ -51,16 +53,22 @@ func NewSSDSort(config recconf.SSDSortConfig) *SSDSort {
 	if config.CacheSize > 0 {
 		cacheSize = config.CacheSize
 	}
+	embPrecision, err := normalizeEmbeddingPrecision(config.EmbeddingPrecision)
+	if err != nil {
+		panic(err)
+	}
 	ssd := SSDSort{
 		embeddingDatasource: embeddingDatasource{
 			logModule:      "SSDSort",
 			keyField:       config.TablePKey,
 			embeddingField: config.EmbeddingColumn,
 			embSeparator:   config.EmbeddingSeparator,
+			embPrecision:   embPrecision,
 		},
 		suffixParam:          config.TableSuffixParam,
 		gamma:                0.25,
 		useSSDStar:           config.UseSSDStar,
+		remainItem:           config.RemainItem,
 		embCache:             cache.New(cache.WithMaximumSize(cacheSize), cache.WithExpireAfterAccess(cacheTime*time.Minute)),
 		lastTableSuffixParam: "",
 		normalizeEmb:         true,
@@ -211,7 +219,7 @@ func (s *SSDSort) loadEmbeddingCache(ctx *context.RecommendContext, items []*mod
 			absentItemIds = append(absentItemIds, string(item.Id))
 			itemMap[string(item.Id)] = item
 		} else {
-			item.Embedding = cloneEmbedding(embI.([]float64))
+			item.Embedding = s.loadEmbedding(embI)
 			if embedSize == 0 {
 				embedSize = len(item.Embedding)
 			} else if embedSize != len(item.Embedding) {
@@ -245,9 +253,12 @@ func (s *SSDSort) loadEmbeddingCache(ctx *context.RecommendContext, items []*mod
 					id, len(vector), embedSize))
 				return errors.New("item embedding size do not match")
 			}
-			s.embCache.Put(id, vector)
+			// Same single-representation fix as DPPSort; the appended 1.0 is exact in
+			// float32 and the float64 default path stays byte-identical.
+			stored := s.storeEmbedding(vector)
+			s.embCache.Put(id, stored)
 			if item, ok := itemMap[id]; ok {
-				item.Embedding = cloneEmbedding(vector)
+				item.Embedding = s.loadEmbedding(stored)
 			}
 			rowNum = rowNum + 1
 		}
@@ -293,6 +304,7 @@ func (s *SSDSort) doSort(items []*module.Item, ctx *context.RecommendContext) []
 	candidateCnt := params.GetInt("ssd_candidate_count", s.candidateCnt)
 	minScorePercent := params.GetFloat("ssd_min_score_percent", s.minScorePercent)
 
+	allItems := items
 	if (candidateCnt > 0 || minScorePercent > 0) && len(items) > ctx.Size {
 		if candidateCnt > 0 {
 			cnt := utils.MaxInt(ctx.Size, candidateCnt)
@@ -314,16 +326,41 @@ func (s *SSDSort) doSort(items []*module.Item, ctx *context.RecommendContext) []
 		ctx.LogInfo(fmt.Sprintf("module=SSDSort\tcandidate count=%d", len(items)))
 	}
 
+	result := items
 	if s.hasEmbeddingTable() {
 		if err := s.loadEmbeddingCache(ctx, items); err != nil {
 			ctx.LogError(fmt.Sprintf("load embedding table cache failed %v", err))
-			return items
+		} else {
+			result = s.SSDWithSlidingWindow(items, ctx)
 		}
-		return s.SSDWithSlidingWindow(items, ctx)
 	} else {
 		ctx.LogWarning("no embedding table and hooks")
 	}
-	return items
+	if s.remainItem {
+		result = appendRemainingItems(result, allItems)
+	}
+	return result
+}
+
+// appendRemainingItems 将未选中的 item 按 all 中的顺序追加到重排结果后。
+func appendRemainingItems(selected, all []*module.Item) []*module.Item {
+	if len(selected) >= len(all) {
+		return selected
+	}
+	selectedCount := make(map[*module.Item]int, len(selected))
+	for _, item := range selected {
+		selectedCount[item]++
+	}
+	result := make([]*module.Item, 0, len(all))
+	result = append(result, selected...)
+	for _, item := range all {
+		if selectedCount[item] > 0 {
+			selectedCount[item]--
+		} else {
+			result = append(result, item)
+		}
+	}
+	return result
 }
 
 // SSDWithSlidingWindow paper: https://arxiv.org/pdf/2107.05204

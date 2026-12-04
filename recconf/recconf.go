@@ -66,6 +66,7 @@ type RecommendConfig struct {
 	GraphConfs                map[string]GraphConfig
 	FeatureStoreConfs         map[string]FeatureStoreConfig
 	FeatureViewCacheConfs     map[string]FeatureViewCacheConfig
+	FeatureCacheConfs         map[string]FeatureCacheConfig
 	KafkaConfs                map[string]KafkaConfig
 	SlsConfs                  map[string]SlsConfig
 	DatahubConfs              map[string]DatahubConfig
@@ -254,6 +255,12 @@ type FeatureDaoConfig struct {
 	// Only valid when FeatureStore = user
 	LoadFromCacheFeaturesName string
 
+	// FeatureCacheName references a process-wide, on-demand cache in FeatureCacheConfs.
+	// The named definition owns the data source, fields, options and cache policy.
+	// The DAO must still set FeatureStore, and it must match the named cache scope.
+	// FeatureAppendKey and duplicate data-source settings are not supported.
+	FeatureCacheName string
+
 	// CacheSize cache featrue data size
 	CacheSize int
 	//CacheTime cache featrue data time in second
@@ -263,6 +270,9 @@ type FeatureDaoConfig struct {
 }
 type FeatureStoreOptionsConfig struct {
 	DlrmHSTU bool
+	// HardSearch warms up filtered sequences asynchronously instead of reading them online.
+	// Only supported for user features backed by FeatureDB sequence feature views.
+	HardSearch bool
 }
 type FeatureConfig struct {
 	FeatureType         string
@@ -296,6 +306,7 @@ type PAIModelConfig struct {
 }
 
 type PIDControllerConfig struct {
+	TargetSampleCount      int // 每请求调控目标抽样数，非正值使用默认50，可被实验参数覆盖
 	AllocateExperimentWise bool
 	DefaultKp              float64
 	DefaultKi              float64
@@ -536,6 +547,7 @@ type RecallEngineParam struct {
 	DiversityParam         string
 	CustomParams           map[string]interface{}
 	TriggerLimit           int
+	IVFNprobePct           float32
 	Timeout                int          // per-way recall timeout in milliseconds, 0 means no per-way timeout
 	VersionId              string       // item vector table version
 	UserEmbeddingVersionId string       // user vector table version
@@ -677,6 +689,9 @@ type UserTriggerDaoConfig struct {
 	AdditionUid string
 
 	TriggerTimeWindow int64 // only use behaviors within recent N seconds, 0 means no time window filter
+
+	// 仅 featurestore 适配器生效，同一请求内共享取数参数相同的原始行为明细。
+	ShareBehaviorInRequest bool
 }
 type TriggerDiversityRuleConfig struct {
 	Dimensions []string
@@ -787,6 +802,21 @@ type FeatureStoreConfig struct {
 	HologresUsername  string
 	HologresPassword  string
 }
+
+// FeatureCacheConfig defines the data source and policy of an on-demand cache.
+// Scene DAOs reference its name and provide only lookup keys and destinations.
+type FeatureCacheConfig struct {
+	FeatureStoreName       string
+	FeatureStore           string // user or item; immutable for a name across reloads.
+	FeatureStoreViewName   string
+	FeatureStoreModelName  string
+	FeatureStoreEntityName string
+	SelectFields           string // View projection; model fields come from its definition.
+	FeatureStoreOptions    FeatureStoreOptionsConfig
+	CacheSize              int
+	CacheTime              int // Expiration after write in seconds; zero defaults to 3600.
+}
+
 type FeatureViewCacheConfig struct {
 	FeatureStoreName       string // reference to FeatureStoreConfs key
 	FeatureStoreViewName   string // FeatureView name in the FeatureStore project
@@ -1187,6 +1217,9 @@ type DPPSortConfig struct {
 	TablePKey          string
 	EmbeddingColumn    string
 	EmbeddingSeparator string
+	// EmbeddingPrecision selects the cache numeric type: "float32" halves memory,
+	// empty or "float64" (default) keeps full precision.
+	EmbeddingPrecision string
 	Alpha              float64
 	CacheTimeInMinutes int
 	CacheSize          int
@@ -1208,8 +1241,13 @@ type SSDSortConfig struct {
 	TablePKey          string
 	EmbeddingColumn    string
 	EmbeddingSeparator string
+	// EmbeddingPrecision selects the cache numeric type: "float32" halves memory,
+	// empty or "float64" (default) keeps full precision.
+	EmbeddingPrecision string
 	Gamma              float64
 	UseSSDStar         bool
+	// RemainItem 为 true 时，重排头部后按分数降序保留其余 item，供后续重排使用。
+	RemainItem         bool
 	CacheTimeInMinutes int
 	CacheSize          int
 	NormalizeEmb       string

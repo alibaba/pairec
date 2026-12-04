@@ -178,6 +178,7 @@ func (r *RankService) Rank(user *module.User, items []*module.Item, context *con
 	if rankConfig.Processor == eas.Eas_Processor_EASYREC {
 		userFeatures = user.MakeUserFeatures2()
 		algoGenerator.SetItemFeatures(rankConfig.ItemFeatures)
+		algoGenerator.(*EasyrecAlgoDataGenerator).SetUserId(string(user.Id))
 	} else {
 		userFeatures = user.MakeUserFeatures()
 	}
@@ -231,7 +232,7 @@ func (r *RankService) Rank(user *module.User, items []*module.Item, context *con
 		if i%batchCount == 0 {
 			var algoData IAlgoData
 			if context.Debug {
-				algoData = algoGenerator.GeneratorAlgoDataDebugWithLevel(100, map[string]string{"request_id": context.RecommendId})
+				algoData = algoGenerator.GeneratorAlgoDataDebugWithLevel(ResolveDebugLevel(context.DebugLevel), map[string]string{"request_id": context.RecommendId})
 			} else {
 				algoData = algoGenerator.GeneratorAlgoData()
 			}
@@ -242,7 +243,7 @@ func (r *RankService) Rank(user *module.User, items []*module.Item, context *con
 	if algoGenerator.HasFeatures() {
 		var algoData IAlgoData
 		if context.Debug {
-			algoData = algoGenerator.GeneratorAlgoDataDebugWithLevel(100, map[string]string{"request_id": context.RecommendId})
+			algoData = algoGenerator.GeneratorAlgoDataDebugWithLevel(ResolveDebugLevel(context.DebugLevel), map[string]string{"request_id": context.RecommendId})
 		} else {
 			algoData = algoGenerator.GeneratorAlgoData()
 		}
