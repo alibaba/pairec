@@ -103,7 +103,7 @@ func (d *ItemStateFilterFeatureStoreDao) Filter(user *User, items []*Item, ctx *
 					properties = item.GetProperties()
 				}
 				if d.filterParam != nil {
-					result, err := d.filterParam.EvaluateByDomain(userFeatures, properties)
+					result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, item)
 					if err != nil {
 						log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterFeatureStoreDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
 					} else if result {
@@ -183,7 +183,7 @@ func (d *ItemStateFilterFeatureStoreDao) Filter(user *User, items []*Item, ctx *
 								itemFeatures = item.GetProperties()
 							}
 							if d.filterParam != nil {
-								result, err := d.filterParam.EvaluateByDomain(userFeatures, itemFeatures)
+								result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, itemFeatures, item)
 								if err != nil {
 									log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterFeatureStoreDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
 								} else if result {
@@ -213,7 +213,7 @@ func (d *ItemStateFilterFeatureStoreDao) Filter(user *User, items []*Item, ctx *
 							}
 
 							if d.filterParam != nil {
-								result, err := d.filterParam.EvaluateByDomain(userFeatures, properties)
+								result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, item)
 								if err != nil {
 									log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterFeatureStoreDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
 								} else if result {

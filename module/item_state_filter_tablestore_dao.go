@@ -52,7 +52,9 @@ func (d *ItemStateFilterTablestoreDao) Filter(user *User, items []*Item, ctx *co
 
 	index := 0
 	userFeatures := user.MakeUserFeatures2()
+	itemMap := make(map[string]*Item, len(items))
 	for i, item := range items {
+		itemMap[string(item.Id)] = item
 		maps[index%cpuCount] = append(maps[index%cpuCount], string(item.Id))
 		if (i+1)%requestCount == 0 {
 			index++
@@ -117,7 +119,7 @@ func (d *ItemStateFilterTablestoreDao) Filter(user *User, items []*Item, ctx *co
 										properties[column.ColumnName] = column.Value
 									}
 									if d.filterParam != nil {
-										result, err := d.filterParam.EvaluateByDomain(userFeatures, properties)
+										result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, itemMap[id])
 										if err != nil {
 											log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterTablestoreDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
 										} else if result {

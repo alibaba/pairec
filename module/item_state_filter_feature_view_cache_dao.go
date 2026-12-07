@@ -116,7 +116,7 @@ func (d *ItemStateFilterFeatureViewCacheDao) Filter(user *User, items []*Item, c
 		}
 
 		if d.filterParam != nil {
-			result, err := d.filterParam.EvaluateByDomain(userFeatures, properties)
+			result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, item)
 			if err != nil {
 				log.Error(fmt.Sprintf("requestId=%s\tmodule=ItemStateFilterFeatureViewCacheDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
 			} else if result {

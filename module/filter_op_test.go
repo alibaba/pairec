@@ -2595,3 +2595,163 @@ func TestExpressionFilterOp(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluateByDomainWithItem(t *testing.T) {
+	highScoreItem := NewItem("abc")
+	highScoreItem.Score = 0.8
+	highScoreItem.RetrieveId = "u2i"
+
+	lowScoreItem := NewItem("abc")
+	lowScoreItem.Score = 0.3
+
+	noRecallItem := NewItem("abc")
+	noRecallItem.Score = 0.8
+
+	testcases := []struct {
+		Config         []recconf.FilterParamConfig
+		UserProperties map[string]interface{}
+		ItemProperties map[string]interface{}
+		Item           *Item
+		Expect         bool
+	}{
+		{
+			Config: []recconf.FilterParamConfig{ // score builtin
+				{
+					Operator: "expression",
+					Value:    "item.score > 0.5",
+				},
+			},
+			ItemProperties: map[string]interface{}{},
+			Item:           highScoreItem,
+			Expect:         true,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // score builtin, filtered
+				{
+					Operator: "expression",
+					Value:    "item.score > 0.5",
+				},
+			},
+			ItemProperties: map[string]interface{}{},
+			Item:           lowScoreItem,
+			Expect:         false,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // greater op on score builtin
+				{
+					Name:     "score",
+					Operator: "greater",
+					Type:     "float",
+					Value:    0.5,
+				},
+			},
+			ItemProperties: map[string]interface{}{},
+			Item:           highScoreItem,
+			Expect:         true,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // item_id and recall_name builtins
+				{
+					Operator: "expression",
+					Value:    `item.item_id == "abc" && item.recall_name == "u2i"`,
+				},
+			},
+			ItemProperties: map[string]interface{}{},
+			Item:           highScoreItem,
+			Expect:         true,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // existing keys take precedence
+				{
+					Operator: "expression",
+					Value:    `item.score < 0.5 && item.item_id == "col_id" && item.recall_name == "col_recall"`,
+				},
+			},
+			ItemProperties: map[string]interface{}{
+				"score":       0.1,
+				"item_id":     "col_id",
+				"recall_name": "col_recall",
+			},
+			Item:   highScoreItem,
+			Expect: true,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // empty RetrieveId not injected
+				{
+					Operator: "expression",
+					Value:    "item.recall_name == nil",
+				},
+			},
+			ItemProperties: map[string]interface{}{},
+			Item:           noRecallItem,
+			Expect:         true,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // nil item keeps legacy behavior
+				{
+					Operator: "expression",
+					Value:    "item.score == nil",
+				},
+			},
+			ItemProperties: map[string]interface{}{},
+			Item:           nil,
+			Expect:         true,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // nil properties map
+				{
+					Operator: "expression",
+					Value:    "item.score > 0.5",
+				},
+			},
+			ItemProperties: nil,
+			Item:           highScoreItem,
+			Expect:         true,
+		},
+	}
+
+	for _, testcase := range testcases {
+		filterParam := NewFilterParamWithConfig(testcase.Config)
+
+		result, err := filterParam.EvaluateByDomainWithItem(testcase.UserProperties, testcase.ItemProperties, testcase.Item)
+
+		if err != nil {
+			t.Error(err)
+		}
+
+		if result != testcase.Expect {
+			t.Error(testcase, "result error", result, testcase.Expect)
+		}
+	}
+}
+
+func TestEvaluateByDomainWithItemNoCachePollution(t *testing.T) {
+	cached := map[string]interface{}{"status": 1}
+	item := NewItem("abc")
+	item.Score = 0.8
+	item.RetrieveId = "u2i"
+
+	filterParam := NewFilterParamWithConfig([]recconf.FilterParamConfig{
+		{
+			Operator: "expression",
+			Value:    "item.score > 0.5",
+		},
+	})
+
+	result, err := filterParam.EvaluateByDomainWithItem(nil, cached, item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result {
+		t.Fatal("expect item kept")
+	}
+
+	if len(cached) != 1 {
+		t.Errorf("cached map polluted, len=%d", len(cached))
+	}
+	for _, key := range []string{"score", "item_id", "recall_name"} {
+		if _, ok := cached[key]; ok {
+			t.Errorf("cached map polluted by key %s", key)
+		}
+	}
+}

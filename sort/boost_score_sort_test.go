@@ -117,4 +117,37 @@ func TestBoostScoreSort(t *testing.T) {
 		assert.Equal(t, float64(1), result[0].Score)
 	})
 
+	t.Run("boost_score_sort_condition_builtins", func(t *testing.T) {
+		var items []*module.Item
+		item1 := module.NewItem("item_1")
+		item1.Score = 0.8
+		item1.RetrieveId = "r1"
+		item2 := module.NewItem("item_2")
+		item2.Score = 0.2
+		item2.RetrieveId = "r1"
+		items = append(items, item1, item2)
+
+		config := recconf.SortConfig{
+			BoostScoreConditions: []recconf.BoostScoreCondition{
+				{
+					Conditions: []recconf.FilterParamConfig{
+						{
+							Operator: "expression",
+							Value:    `item.score > 0.5 && item.recall_name == "r1" && item.item_id == "item_1"`,
+						},
+					},
+					Expression: "score * 10",
+				},
+			},
+		}
+		user := module.NewUser("u1")
+		sortData := SortData{Data: items, User: user, Context: &context.RecommendContext{RecommendId: "test_req"}}
+		NewBoostScoreSort(config).Sort(&sortData)
+
+		result := sortData.Data.([]*module.Item)
+
+		assert.Equal(t, float64(8), result[0].Score)
+		assert.Equal(t, 0.2, result[1].Score)
+	})
+
 }

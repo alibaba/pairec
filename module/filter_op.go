@@ -3,6 +3,7 @@ package module
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"math"
 	"strings"
 
@@ -502,6 +503,31 @@ func (p *FilterParam) Evaluate(properties map[string]interface{}) (bool, error) 
 		}
 	}
 	return true, nil
+}
+
+// EvaluateByDomainWithItem injects item builtins (score, item_id, recall_name)
+// into a cloned property map so shared cached maps stay untouched; existing
+// keys take precedence over builtins.
+func (p *FilterParam) EvaluateByDomainWithItem(userProperties, itemProperties map[string]interface{}, item *Item) (bool, error) {
+	if item != nil {
+		properties := maps.Clone(itemProperties)
+		if properties == nil {
+			properties = make(map[string]interface{}, 3)
+		}
+		if _, ok := properties["score"]; !ok {
+			properties["score"] = item.Score
+		}
+		if _, ok := properties["item_id"]; !ok {
+			properties["item_id"] = string(item.Id)
+		}
+		if item.RetrieveId != "" {
+			if _, ok := properties["recall_name"]; !ok {
+				properties["recall_name"] = item.RetrieveId
+			}
+		}
+		itemProperties = properties
+	}
+	return p.EvaluateByDomain(userProperties, itemProperties)
 }
 
 func (p *FilterParam) EvaluateByDomain(userProperties, itemProperties map[string]interface{}) (bool, error) {
