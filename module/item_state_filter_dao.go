@@ -28,6 +28,10 @@ func NewItemStateFilterDao(config recconf.FilterConfig, f FeatureTransFunc) Item
 		return NewItemStateFilterHBaseThriftDao(config)
 	} else if config.ItemStateDaoConf.AdapterType == recconf.DataSource_Type_FeatureStore {
 		return NewItemStateFilterFeatureStoreDao(config, f)
+	} else if config.ItemStateDaoConf.AdapterType == "" {
+		// No datasource configured: evaluate FilterParams on the properties
+		// items already carry instead of failing the construction.
+		return NewItemStateFilterLocalDao(config, f)
 	}
 
 	panic(fmt.Sprintf("ItemStateFilterDao:not found, name:%s", config.Name))
