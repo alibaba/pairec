@@ -1232,6 +1232,13 @@ type DPPSortConfig struct {
 	EmbMissedThreshold float64
 	FilterRetrieveIds  []string
 	EnsurePositiveSim  string
+	// CrossPageEnable conditions the first DPP window on the tail items of the
+	// previous page passed by the client, so diversification spans pages. Only
+	// effective when an embedding table/view datasource is configured.
+	CrossPageEnable bool
+	// LastItemIdsParam is the request param carrying the previous page item ids,
+	// default "last_page_item_ids" (same param as DiversityRuleSortV2).
+	LastItemIdsParam string
 }
 type SSDSortConfig struct {
 	Name               string

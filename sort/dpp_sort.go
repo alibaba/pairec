@@ -39,6 +39,8 @@ type DPPSort struct {
 	embMissThreshold     float64
 	filterRetrieveIds    []string
 	ensurePosSimilarity  bool
+	crossPageEnable      bool
+	lastItemIdsParam     string
 }
 
 type EmbeddingHookFunc func(context *context.RecommendContext, item *module.Item) []float64
@@ -125,6 +127,11 @@ func NewDPPSort(config recconf.DPPSortConfig) *DPPSort {
 	if config.EmbMissedThreshold > 0 {
 		dpp.embMissThreshold = config.EmbMissedThreshold
 	}
+	dpp.crossPageEnable = config.CrossPageEnable
+	dpp.lastItemIdsParam = config.LastItemIdsParam
+	if dpp.lastItemIdsParam == "" {
+		dpp.lastItemIdsParam = defaultLastItemIdsParam
+	}
 
 	return &dpp
 }
@@ -190,7 +197,11 @@ func (s *DPPSort) Sort(sortData *SortData) error {
 	return nil
 }
 
-func (s *DPPSort) loadEmbeddingCache(ctx *context.RecommendContext, items []*module.Item) (int, error) {
+// resolveTableSuffix resolves the runtime datasource suffix from the AB param
+// named by suffixParam and invalidates embCache when it changes. Both the
+// candidate loader and the previous-page loader call it so they always query
+// the same table/view version within one request.
+func (s *DPPSort) resolveTableSuffix(ctx *context.RecommendContext) string {
 	client := abtest.GetExperimentClient()
 	tableSuffix := ""
 	if s.suffixParam != "" && client != nil {
@@ -205,6 +216,11 @@ func (s *DPPSort) loadEmbeddingCache(ctx *context.RecommendContext, items []*mod
 		}
 		s.mu.Unlock()
 	}
+	return tableSuffix
+}
+
+func (s *DPPSort) loadEmbeddingCache(ctx *context.RecommendContext, items []*module.Item) (int, error) {
+	tableSuffix := s.resolveTableSuffix(ctx)
 
 	absentItemIds := make([]interface{}, 0)
 	embedSize := 0
@@ -271,6 +287,103 @@ func (s *DPPSort) loadEmbeddingCache(ctx *context.RecommendContext, items []*mod
 	return embedSize, nil
 }
 
+// loadPrevEmbeddings loads previous-page item vectors for cross-page
+// conditioning. Cache hits are cloned and misses are queried and cached exactly
+// like candidate vectors, but missing vectors are skipped instead of
+// random-filled: a random vector would inject noise into the conditioning.
+func (s *DPPSort) loadPrevEmbeddings(ctx *context.RecommendContext, ids []string) ([]*module.Item, int) {
+	tableSuffix := s.resolveTableSuffix(ctx)
+	items := make([]*module.Item, 0, len(ids))
+	absentIds := make([]interface{}, 0)
+	embedSize := 0
+	for _, id := range ids {
+		if embI, ok := s.embCache.GetIfPresent(id); ok {
+			if emb := s.loadEmbedding(embI); len(emb) > 0 {
+				item := module.NewItem(id)
+				item.Embedding = emb
+				items = append(items, item)
+				if embedSize == 0 {
+					embedSize = len(emb)
+				}
+				continue
+			}
+		}
+		absentIds = append(absentIds, id)
+	}
+	if len(absentIds) > 0 {
+		vectors, err := s.queryEmbeddings(ctx, absentIds, tableSuffix)
+		if err != nil {
+			ctx.LogWarning(fmt.Sprintf("module=DPPSort\tload prev page embeddings failed: %v", err))
+			return items, embedSize
+		}
+		for _, id := range absentIds {
+			vector := vectors[id.(string)]
+			if len(vector) == 0 {
+				continue
+			}
+			if s.normalizeEmb {
+				normV := floats.Norm(vector, 2)
+				floats.Scale(1/normV, vector)
+			}
+			embedSize = len(vector)
+			stored := s.storeEmbedding(vector)
+			s.embCache.Put(id.(string), stored)
+			item := module.NewItem(id.(string))
+			item.Embedding = s.loadEmbedding(stored)
+			items = append(items, item)
+		}
+	}
+	return items, embedSize
+}
+
+// loadCrossPageItems prepares the previous-page prefix for cross-page
+// conditioning: it parses and dedups the client-passed ids, keeps at most the
+// last windowSize of them (only the first window is conditioned), loads their
+// vectors and drops entries whose dimension does not match the candidates.
+// The returned existed indices mark candidates already shown on the previous
+// page so they can never be selected again, including by the fallback fill.
+func (s *DPPSort) loadCrossPageItems(ctx *context.RecommendContext, items []*module.Item, windowSize, lenEmb int) ([]*module.Item, []int) {
+	ids := parseLastPageItemIds(getLastPageParam(ctx, s.lastItemIdsParam))
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	seen := make(map[string]bool, len(ids))
+	uniq := make([]string, 0, len(ids))
+	for _, id := range ids {
+		if !seen[id] {
+			seen[id] = true
+			uniq = append(uniq, id)
+		}
+	}
+	if len(uniq) > windowSize {
+		uniq = uniq[len(uniq)-windowSize:]
+	}
+
+	existed := make([]int, 0)
+	for i, item := range items {
+		if seen[string(item.Id)] {
+			existed = append(existed, i)
+		}
+	}
+
+	prevItems, _ := s.loadPrevEmbeddings(ctx, uniq)
+	valid := prevItems[:0]
+	for _, item := range prevItems {
+		// Hooks run on feature-less history items too; an entry whose combined
+		// dimension mismatches the candidates would fail the whole matrix, and
+		// a zero vector normalizes to NaN, so drop either and keep the rest.
+		if len(item.Embedding)+len(s.GenerateEmbedding(ctx, item)) != lenEmb || floats.HasNaN(item.Embedding) {
+			continue
+		}
+		valid = append(valid, item)
+	}
+	// Always log when ids were passed: prefix count=0 exposes a silently
+	// ineffective warmup (all vectors missing/invalid), masked exposes dedup.
+	ctx.LogInfo(fmt.Sprintf("module=DPPSort\tcross page prev ids=%d\tprefix count=%d\tmasked candidates=%d",
+		len(ids), len(valid), len(existed)))
+	return valid, existed
+}
+
 func (s *DPPSort) doSort(items []*module.Item, ctx *context.RecommendContext) []*module.Item {
 	if len(items) == 0 {
 		return make([]*module.Item, 0)
@@ -316,26 +429,44 @@ func (s *DPPSort) doSort(items []*module.Item, ctx *context.RecommendContext) []
 				ctx.LogInfo(fmt.Sprintf("find embedding table: %s, not find HooksEmb", s.embeddingSource()))
 			}
 		}
-		kernelMatrix, err := s.KernelMatrix(ctx, items, lenEmb+len(hookEmb), true)
+		var prevItems []*module.Item
+		var prevExisted []int
+		if s.crossPageEnable {
+			prevItems, prevExisted = s.loadCrossPageItems(ctx, items, windowSize, lenEmb+len(hookEmb))
+			// A page that cannot be filled after masking previous-page
+			// duplicates falls back to the original order instead of
+			// returning fewer items than requested.
+			if len(prevExisted) > 0 && len(items)-len(prevExisted) < ctx.Size {
+				ctx.LogInfo(fmt.Sprintf("module=DPPSort\tcross page skip dpp: selectable=%d, size=%d",
+					len(items)-len(prevExisted), ctx.Size))
+				return items
+			}
+			// existed indices are candidate-relative; the combined matrix
+			// places candidates after the prefix rows
+			for i := range prevExisted {
+				prevExisted[i] += len(prevItems)
+			}
+		}
+		kernelMatrix, err := s.KernelMatrix(ctx, items, lenEmb+len(hookEmb), true, prevItems)
 		if err != nil {
 			ctx.LogError(fmt.Sprintf("build kernel matrix failed %v", err))
 			return items
 		}
-		slice := DPPWithWindow(kernelMatrix, ctx.Size, windowSize)
+		slice := DPPWithWindowPrefix(kernelMatrix, ctx.Size, windowSize, len(prevItems), prevExisted)
 		if ctx.Debug {
 			ctx.LogDebug(fmt.Sprintf("the length of dpp-return items is %d and the ctx.size is %d, window=%d",
 				len(slice), ctx.Size, windowSize))
 		}
 		retItems := make([]*module.Item, 0, ctx.Size)
 		for _, i := range slice {
-			retItems = append(retItems, items[i])
+			retItems = append(retItems, items[i-len(prevItems)])
 		}
 		return retItems
 	} else if s.hasHookFunc() {
 		ctx.LogDebug("not find embedding table, find HooksEmb")
 		hookEmb := s.GenerateEmbedding(ctx, items[0])
 		ctx.LogDebug(fmt.Sprintf("first dpp hook emb: %v", hookEmb))
-		kernelMatrix, err := s.KernelMatrix(ctx, items, len(hookEmb), false)
+		kernelMatrix, err := s.KernelMatrix(ctx, items, len(hookEmb), false, nil)
 		if err != nil {
 			ctx.LogError(fmt.Sprintf("build kernel matrix failed %v", err))
 			return items
@@ -372,7 +503,7 @@ func (s *DPPSort) GenerateEmbedding(context *context.RecommendContext, item *mod
 	return ret
 }
 
-func (s *DPPSort) KernelMatrix(context *context.RecommendContext, items []*module.Item, lenEmb int, hasTable bool) (*mat.Dense, error) {
+func (s *DPPSort) KernelMatrix(context *context.RecommendContext, items []*module.Item, lenEmb int, hasTable bool, prevItems []*module.Item) (*mat.Dense, error) {
 	params := context.ExperimentResult.GetExperimentParams()
 	alpha := params.GetFloat("dpp_alpha", s.alpha)
 	context.LogDebug(fmt.Sprintf("dpp alpha: %f", alpha))
@@ -474,32 +605,126 @@ func (s *DPPSort) KernelMatrix(context *context.RecommendContext, items []*modul
 	kernelMat.Mul(ruDiag, &similarities)
 	kernelMat.Mul(&kernelMat, ruDiag)
 
-	return &kernelMat, nil
+	if len(prevItems) == 0 {
+		return &kernelMat, nil
+	}
+
+	// Prefix rows for the previous-page items: their own relevance weight
+	// cancels out of the Schur complement, so it only needs to stay on the
+	// candidates' scale to keep the greedy gain clear of the epsilon cutoff.
+	prevWeight := floats.Max(rawScores)
+	prevSize := len(prevItems)
+	totalSize := prevSize + itemSize
+	prevFeatureMat := mat.NewDense(totalSize, lenEmb+1, nil)
+	for row, item := range prevItems {
+		embs := s.GenerateEmbedding(context, item)
+		itemEmb := item.Embedding
+		if len(embs) != 0 {
+			embs = append(embs, itemEmb...)
+			norm := floats.Norm(embs, 2)
+			floats.Scale(1/norm, embs)
+		} else {
+			embs = cloneEmbedding(itemEmb)
+		}
+		embs = append(embs, 1)
+		floats.Scale(1/math.Sqrt2, embs)
+		prevFeatureMat.SetRow(row, embs)
+	}
+	for row := 0; row < itemSize; row++ {
+		prevFeatureMat.SetRow(prevSize+row, featureMat.RawRowView(row))
+	}
+	var totalSim mat.Dense
+	totalSim.Mul(prevFeatureMat, prevFeatureMat.T())
+	totalDiag := mat.NewDense(totalSize, totalSize, nil)
+	for i := 0; i < prevSize; i++ {
+		totalDiag.Set(i, i, prevWeight)
+	}
+	for i, v := range rawScores {
+		totalDiag.Set(prevSize+i, prevSize+i, v)
+	}
+	var totalKernel mat.Dense
+	totalKernel.Mul(totalDiag, &totalSim)
+	totalKernel.Mul(&totalKernel, totalDiag)
+	return &totalKernel, nil
 }
 
 func DPPWithWindow(L *mat.Dense, topN int, windowSize int) []int {
+	return DPPWithWindowPrefix(L, topN, windowSize, 0, nil)
+}
+
+// DPPWithWindowPrefix behaves like DPPWithWindow, but the first window is
+// conditioned on the prefixCount leading rows of L (the previous-page items):
+// they take part in the greedy updates yet are never returned. prevExisted
+// holds candidate row indices (already offset by prefixCount) that must not be
+// selected, e.g. candidates already shown on the previous page.
+func DPPWithWindowPrefix(L *mat.Dense, topN int, windowSize int, prefixCount int, prevExisted []int) []int {
+	if prefixCount > 0 {
+		// Clamp to the selectable candidates: with masked rows the gains can
+		// exhaust, and the argmax over all-NaN returns row 0, a prefix row
+		// whose index would make the caller's shift negative.
+		N, _ := L.Dims()
+		available := N - prefixCount
+		for _, idx := range prevExisted {
+			if idx >= prefixCount {
+				available--
+			}
+		}
+		if topN > available {
+			topN = available
+		}
+	}
 	result := make([]int, 0, topN)
 	if topN <= windowSize {
-		return DPP(L, topN, result)
+		return dppGreedy(L, topN, prevExisted, prefixCount)
 	}
-	for i := 0; i < topN/windowSize; i++ {
-		subResult := DPP(L, windowSize, result)
+	// keep the original window schedule so the prefixCount=0 path stays
+	// bit-identical to the legacy behavior even when topN exceeds the row count
+	subResult := dppGreedy(L, windowSize, prevExisted, prefixCount)
+	result = append(result, subResult...)
+	for i := 1; i < topN/windowSize; i++ {
+		subResult := dppGreedy(L, windowSize, maskPrefixRows(result, prefixCount), 0)
 		result = append(result, subResult...)
 	}
 	if topN%windowSize > 0 {
-		subResult := DPP(L, topN%windowSize, result)
+		subResult := dppGreedy(L, topN%windowSize, maskPrefixRows(result, prefixCount), 0)
 		result = append(result, subResult...)
 	}
 	return result
 }
 
+// maskPrefixRows adds the prefix rows to existed so later windows can never
+// select them; without a prefix it returns existed unchanged.
+func maskPrefixRows(existed []int, prefixCount int) []int {
+	if prefixCount == 0 {
+		return existed
+	}
+	masked := make([]int, 0, prefixCount+len(existed))
+	for i := 0; i < prefixCount; i++ {
+		masked = append(masked, i)
+	}
+	return append(masked, existed...)
+}
+
 func DPP(L *mat.Dense, topN int, existed []int) []int {
+	return dppGreedy(L, topN, existed, 0)
+}
+
+// dppGreedy is the shared greedy DPP loop. prefixCount leading rows are forced
+// selections used only for conditioning: their update steps run first and they
+// are stripped from the result. A prefix row whose gain falls below epsilon is
+// skipped, not aborted: unlike the argmax-selected candidates, a small gain on
+// a forced row only means that history item is (near-)dependent on the earlier
+// ones and carries no new diversity information.
+func dppGreedy(L *mat.Dense, topN int, existed []int, prefixCount int) []int {
 	epsilon := 1e-10
 	N, _ := L.Dims()
-	if topN > N {
-		topN = N
+	if topN+prefixCount > N {
+		topN = N - prefixCount
 	}
-	Y := make([]int, 0, topN)
+	if topN <= 0 {
+		return make([]int, 0)
+	}
+	Y := make([]int, 0, topN+prefixCount)
 	_d2 := make([]float64, N)
 	for i := 0; i < N; i++ {
 		if indexOf(existed, i) < 0 {
@@ -508,14 +733,49 @@ func DPP(L *mat.Dense, topN int, existed []int) []int {
 			_d2[i] = math.NaN()
 		}
 	}
-	j := floats.MaxIdx(_d2)
-	Y = append(Y, j)
 
 	d2 := mat.NewVecDense(N, _d2)
-	c := mat.NewDense(topN, N, nil)
+	c := mat.NewDense(topN+prefixCount, N, nil)
 	ss := mat.NewDense(1, N, nil)
 	e := mat.NewDense(1, N, nil)
-	for len(Y) < topN {
+
+	j := -1
+	prefixSelected := 0
+	for p := 0; p < prefixCount; p++ {
+		dj := d2.AtVec(p)
+		if dj < epsilon {
+			d2.SetVec(p, math.NaN())
+			continue
+		}
+		Y = append(Y, p)
+		prefixSelected++
+		j = p
+		dj = math.Sqrt(dj)
+		k := len(Y) - 1
+		Lj := L.Slice(j, j+1, 0, N)
+		if k == 0 {
+			e.Scale(1/dj, Lj)
+		} else {
+			cj := c.Slice(0, k, j, j+1)
+			ss.Mul(cj.T(), c.Slice(0, k, 0, N)) // s = <cj, ci>
+			e.Sub(Lj, ss)                       // e = Lj - s
+			e.Scale(1/dj, e)                    // e = e / dj
+		}
+		c.SetRow(k, e.RawRowView(0)) // c = [c, e]
+		e.MulElem(e, e)              // e = e^2
+		d2.SubVec(d2, e.RowView(0))  // d2 = d2 - e2
+		d2.SetVec(j, math.NaN())     // j has already be selected, set to NaN
+	}
+	if j < 0 {
+		// no prefix row survived; start from the best candidate as usual
+		j = floats.MaxIdx(_d2)
+		Y = append(Y, j)
+	} else {
+		j = floats.MaxIdx(d2.RawVector().Data)
+		Y = append(Y, j)
+	}
+
+	for len(Y) < topN+prefixSelected {
 		dj := d2.AtVec(j)
 		if dj < epsilon {
 			break
@@ -539,18 +799,18 @@ func DPP(L *mat.Dense, topN int, existed []int) []int {
 		j = floats.MaxIdx(d2.RawVector().Data)
 		Y = append(Y, j)
 	}
-	if len(Y) < topN {
-		for i := 0; i < N; i++ {
+	if len(Y) < topN+prefixSelected {
+		for i := prefixCount; i < N; i++ {
 			if indexOf(existed, i) < 0 && indexOf(Y, i) < 0 {
 				Y = append(Y, i)
-				if len(Y) == topN {
+				if len(Y) == topN+prefixSelected {
 					break
 				}
 			}
 		}
 	}
 
-	return Y
+	return Y[prefixSelected:]
 }
 
 func indexOf(a []int, e int) int {
