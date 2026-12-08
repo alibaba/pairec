@@ -150,4 +150,43 @@ func TestBoostScoreSort(t *testing.T) {
 		assert.Equal(t, 0.2, result[1].Score)
 	})
 
+	// With filterAll, later conditions evaluate against the updated score,
+	// while each scoring expression still computes from the pre-boost score.
+	t.Run("boost_score_sort_chained_score_sync", func(t *testing.T) {
+		var items []*module.Item
+		item1 := module.NewItem("item_1")
+		item1.Score = 0.4
+		item2 := module.NewItem("item_2")
+		item2.Score = 0.2
+		items = append(items, item1, item2)
+
+		config := recconf.SortConfig{
+			BoostScoreConditionsFilterAll: true,
+			BoostScoreConditions: []recconf.BoostScoreCondition{
+				{
+					Conditions: []recconf.FilterParamConfig{
+						{Operator: "expression", Value: "item.score > 0.3"},
+					},
+					Expression: "score * 2",
+				},
+				{
+					Conditions: []recconf.FilterParamConfig{
+						{Operator: "expression", Value: "item.score > 0.6"},
+					},
+					Expression: "score * 2",
+				},
+			},
+		}
+		user := module.NewUser("u1")
+		sortData := SortData{Data: items, User: user, Context: &context.RecommendContext{RecommendId: "test_req"}}
+		NewBoostScoreSort(config).Sort(&sortData)
+
+		result := sortData.Data.([]*module.Item)
+
+		// 0.4 -> 0.8 (c1) -> 1.6 (c2 sees the updated 0.8); scoring inputs
+		// stay pre-boost: 0.4*2 then 0.8*2, not 0.8*2 twice.
+		assert.Equal(t, 1.6, result[0].Score)
+		assert.Equal(t, 0.2, result[1].Score)
+	})
+
 }

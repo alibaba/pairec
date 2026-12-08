@@ -78,7 +78,6 @@ func (s *BoostScoreSort) doSort(sortData *SortData) error {
 		properties := item.GetCloneFeatures()
 		for _, condition := range s.conditions {
 			// properties is a per-item private clone; inject builtins in place.
-			// The score write below keeps the legacy chained-condition semantics.
 			if flag, err := condition.filterParam.EvaluateByDomainWithItemInPlace(userProperties, properties, item); err == nil && flag {
 				properties["score"] = item.Score
 				result, err := condition.evaluableExpression.Evaluate(properties)
@@ -92,6 +91,9 @@ func (s *BoostScoreSort) doSort(sortData *SortData) error {
 								sortData.Context.RecommendId, s.name, item.Id, item.Score, value))
 						}
 						item.Score = value
+						// Keep the shared score in sync so later conditions
+						// evaluate against the updated score.
+						properties["score"] = value
 					}
 				}
 				if !s.filterAll {
