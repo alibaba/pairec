@@ -1274,6 +1274,7 @@ type DebugConfig struct {
 type FeatureLogConfig struct {
 	OutputType   string
 	Rate         int
+	DebugUsers   []string
 	DatahubName  string
 	KafKaName    string
 	UserFeatures string
