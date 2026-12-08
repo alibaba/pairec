@@ -9,6 +9,7 @@ import (
 
 	"github.com/alibaba/pairec/v2/algorithm/eas/easyrec"
 	"github.com/alibaba/pairec/v2/algorithm/response"
+	"github.com/alibaba/pairec/v2/log"
 	"github.com/alibaba/pairec/v2/utils"
 )
 
@@ -703,6 +704,15 @@ func torchrecEmbeddingResponseFunc(data interface{}) (ret []response.AlgoRespons
 		return
 	}
 	outputs := resp.GetMapOutputs()
+	// Map iteration order is random, so with multiple outputs the selected
+	// tensor is nondeterministic; warn but keep the legacy behavior.
+	if len(outputs) > 1 {
+		names := make([]string, 0, len(outputs))
+		for name := range outputs {
+			names = append(names, name)
+		}
+		log.Warning(fmt.Sprintf("torchrecEmbeddingResponseFunc got %d outputs %v, the selected one is nondeterministic", len(outputs), names))
+	}
 	var embeddings []float32
 	var dimSize int
 	for _, arrayProto := range outputs {
@@ -730,7 +740,11 @@ func torchrecMultiEmbeddingResponseFunc(data interface{}) ([]response.AlgoRespon
 	if !ok || resp == nil {
 		return nil, fmt.Errorf("multi-embedding response is not TorchRecPBResponse")
 	}
-	for output, tensor := range resp.GetMapOutputs() {
+	outputs := resp.GetMapOutputs()
+	if len(outputs) > 1 {
+		log.Warning(fmt.Sprintf("multi-embedding response got %d outputs, the selected one is nondeterministic", len(outputs)))
+	}
+	for output, tensor := range outputs {
 		if tensor == nil || tensor.ArrayShape == nil {
 			return nil, fmt.Errorf("multi-embedding output %q is missing its tensor or shape", output)
 		}
