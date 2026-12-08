@@ -453,6 +453,9 @@ func (p *InFilterOp) OpDomain() string {
 
 type FilterParam struct {
 	operators []FilterOp
+	// noItemBuiltins is set when the config provably never reads the
+	// score/item_id/recall_name builtins, skipping clone and injection.
+	noItemBuiltins bool
 }
 
 func NewFilterParamWithConfig(configs []recconf.FilterParamConfig) *FilterParam {
@@ -492,7 +495,30 @@ func NewFilterParamWithConfig(configs []recconf.FilterParamConfig) *FilterParam 
 		}
 	}
 
+	p.noItemBuiltins = !configsReferenceItemBuiltins(configs)
+
 	return &p
+}
+
+// configsReferenceItemBuiltins conservatively reports whether any condition
+// may read the score/item_id/recall_name builtins, covering operator names,
+// expression text and domain-qualified values (e.g. "item.score"). False
+// positives only disable the fast path, never change evaluation semantics.
+func configsReferenceItemBuiltins(configs []recconf.FilterParamConfig) bool {
+	for _, config := range configs {
+		switch config.Name {
+		case "score", "item_id", "recall_name":
+			return true
+		}
+		value := utils.ToString(config.Value, "")
+		if strings.Contains(value, "score") || strings.Contains(value, "item_id") || strings.Contains(value, "recall_name") {
+			return true
+		}
+		if configsReferenceItemBuiltins(config.Configs) {
+			return true
+		}
+	}
+	return false
 }
 
 func (p *FilterParam) Evaluate(properties map[string]interface{}) (bool, error) {
@@ -509,23 +535,35 @@ func (p *FilterParam) Evaluate(properties map[string]interface{}) (bool, error) 
 // into a cloned property map so shared cached maps stay untouched; existing
 // keys take precedence over builtins.
 func (p *FilterParam) EvaluateByDomainWithItem(userProperties, itemProperties map[string]interface{}, item *Item) (bool, error) {
-	if item != nil {
-		properties := maps.Clone(itemProperties)
-		if properties == nil {
-			properties = make(map[string]interface{}, 3)
+	return p.evaluateWithItem(userProperties, itemProperties, item, false)
+}
+
+// EvaluateByDomainWithItemInPlace is EvaluateByDomainWithItem for caller-owned
+// private maps (fresh clones or per-row maps): builtins are injected directly
+// without a second copy. Never pass shared cache or config maps.
+func (p *FilterParam) EvaluateByDomainWithItemInPlace(userProperties, itemProperties map[string]interface{}, item *Item) (bool, error) {
+	return p.evaluateWithItem(userProperties, itemProperties, item, true)
+}
+
+func (p *FilterParam) evaluateWithItem(userProperties, itemProperties map[string]interface{}, item *Item, owned bool) (bool, error) {
+	if item != nil && !p.noItemBuiltins {
+		if !owned {
+			itemProperties = maps.Clone(itemProperties)
 		}
-		if _, ok := properties["score"]; !ok {
-			properties["score"] = item.Score
+		if itemProperties == nil {
+			itemProperties = make(map[string]interface{}, 3)
 		}
-		if _, ok := properties["item_id"]; !ok {
-			properties["item_id"] = string(item.Id)
+		if _, ok := itemProperties["score"]; !ok {
+			itemProperties["score"] = item.Score
+		}
+		if _, ok := itemProperties["item_id"]; !ok {
+			itemProperties["item_id"] = string(item.Id)
 		}
 		if item.RetrieveId != "" {
-			if _, ok := properties["recall_name"]; !ok {
-				properties["recall_name"] = item.RetrieveId
+			if _, ok := itemProperties["recall_name"]; !ok {
+				itemProperties["recall_name"] = item.RetrieveId
 			}
 		}
-		itemProperties = properties
 	}
 	return p.EvaluateByDomain(userProperties, itemProperties)
 }

@@ -119,7 +119,7 @@ func (d *ItemStateFilterTablestoreDao) Filter(user *User, items []*Item, ctx *co
 										properties[column.ColumnName] = column.Value
 									}
 									if d.filterParam != nil {
-										result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, itemMap[id])
+										result, err := d.filterParam.EvaluateByDomainWithItemInPlace(userFeatures, properties, itemMap[id])
 										if err != nil {
 											log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterTablestoreDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
 										} else if result {

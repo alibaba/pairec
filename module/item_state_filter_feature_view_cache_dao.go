@@ -116,7 +116,10 @@ func (d *ItemStateFilterFeatureViewCacheDao) Filter(user *User, items []*Item, c
 		}
 
 		if d.filterParam != nil {
-			result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, item)
+			// properties is private after transFunc or the restoreItemId clone,
+			// or when a fresh fallback map was built; otherwise it is shared.
+			owned := d.transFunc != nil || restoreItemId || (!found && d.defaultFieldValues == nil)
+			result, err := d.filterParam.evaluateWithItem(userFeatures, properties, item, owned)
 			if err != nil {
 				log.Error(fmt.Sprintf("requestId=%s\tmodule=ItemStateFilterFeatureViewCacheDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
 			} else if result {

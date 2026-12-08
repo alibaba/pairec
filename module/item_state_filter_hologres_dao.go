@@ -112,7 +112,7 @@ func (d *ItemStateFilterHologresDao) Filter(user *User, items []*Item, context *
 					properties = item.GetProperties()
 				}
 				if d.filterParam != nil {
-					result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, item)
+					result, err := d.filterParam.evaluateWithItem(userFeatures, properties, item, d.transFunc != nil)
 					if err != nil {
 						log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterHologresDao\tevent=EvaluateFilterParam\terror=%v", context.RecommendId, err))
 					} else if result {
@@ -304,7 +304,7 @@ func (d *ItemStateFilterHologresDao) Filter(user *User, items []*Item, context *
 							}
 						}
 						if d.filterParam != nil {
-							result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, item)
+							result, err := d.filterParam.evaluateWithItem(userFeatures, properties, item, d.transFunc != nil)
 							if err != nil {
 								log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterHologresDao\tevent=EvaluateFilterParam\terror=%v", context.RecommendId, err))
 							} else if result {
@@ -332,7 +332,7 @@ func (d *ItemStateFilterHologresDao) Filter(user *User, items []*Item, context *
 								properties = item.GetProperties()
 							}
 							if d.filterParam != nil {
-								result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, item)
+								result, err := d.filterParam.evaluateWithItem(userFeatures, properties, item, d.transFunc != nil)
 								if err != nil {
 									log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterHologresDao\tevent=EvaluateFilterParam\terror=%v", context.RecommendId, err))
 								} else if result {

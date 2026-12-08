@@ -2755,3 +2755,81 @@ func TestEvaluateByDomainWithItemNoCachePollution(t *testing.T) {
 		}
 	}
 }
+
+// Configs that never reference the builtins must take the zero-allocation
+// fast path: no clone, no injection, shared maps passed through untouched.
+func TestFilterParamBuiltinFastPath(t *testing.T) {
+	plain := NewFilterParamWithConfig([]recconf.FilterParamConfig{
+		{Operator: "equal", Name: "state", Type: "int", Value: 1, Domain: "item"},
+	})
+	if !plain.noItemBuiltins {
+		t.Fatal("plain config should be marked as not referencing builtins")
+	}
+	item := NewItem("i1")
+	item.Score = 0.9
+	props := map[string]interface{}{"state": 1}
+	result, err := plain.EvaluateByDomainWithItem(nil, props, item)
+	if err != nil || !result {
+		t.Fatalf("expect item kept, result=%v err=%v", result, err)
+	}
+	if len(props) != 1 {
+		t.Errorf("fast path must not inject into the passed map, len=%d", len(props))
+	}
+
+	referencing := [][]recconf.FilterParamConfig{
+		{{Operator: "greater", Name: "score", Type: "int", Value: 0}},
+		{{Operator: "expression", Value: "item.score > 0.5"}},
+		{{Operator: "equal", Name: "x", Type: "string", Value: "item.score"}},
+		{{Operator: "bool", Configs: []recconf.FilterParamConfig{
+			{Operator: "expression", Value: "item.recall_name == 'r'"},
+		}}},
+	}
+	for i, configs := range referencing {
+		if NewFilterParamWithConfig(configs).noItemBuiltins {
+			t.Errorf("case %d references builtins but was marked as plain", i)
+		}
+	}
+}
+
+// In-place injection mutates the caller-owned map, keeps existing-key
+// precedence, and tolerates nil maps and nil items.
+func TestEvaluateByDomainWithItemInPlace(t *testing.T) {
+	p := NewFilterParamWithConfig([]recconf.FilterParamConfig{
+		{Operator: "expression", Value: "item.score > 0.5"},
+	})
+	item := NewItem("abc")
+	item.Score = 0.8
+	item.RetrieveId = "r1"
+
+	props := map[string]interface{}{"state": 1}
+	result, err := p.EvaluateByDomainWithItemInPlace(nil, props, item)
+	if err != nil || !result {
+		t.Fatalf("expect item kept, result=%v err=%v", result, err)
+	}
+	if props["score"] != 0.8 || props["item_id"] != "abc" || props["recall_name"] != "r1" {
+		t.Errorf("builtins not injected in place: %v", props)
+	}
+
+	low := map[string]interface{}{"score": 0.1}
+	result, err = p.EvaluateByDomainWithItemInPlace(nil, low, item)
+	if err != nil || result {
+		t.Fatalf("existing score must take precedence, result=%v err=%v", result, err)
+	}
+	if low["score"] != 0.1 {
+		t.Errorf("existing score overwritten: %v", low["score"])
+	}
+
+	if _, err = p.EvaluateByDomainWithItemInPlace(nil, nil, item); err != nil {
+		t.Fatalf("nil map must be tolerated: %v", err)
+	}
+	plain := NewFilterParamWithConfig([]recconf.FilterParamConfig{
+		{Operator: "equal", Name: "state", Type: "int", Value: 1, Domain: "item"},
+	})
+	untouched := map[string]interface{}{"state": 1}
+	if _, err = plain.EvaluateByDomainWithItemInPlace(nil, untouched, nil); err != nil {
+		t.Fatalf("nil item must be tolerated: %v", err)
+	}
+	if len(untouched) != 1 {
+		t.Errorf("nil item must not inject, len=%d", len(untouched))
+	}
+}

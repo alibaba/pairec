@@ -77,7 +77,9 @@ func (s *BoostScoreSort) doSort(sortData *SortData) error {
 	for _, item := range items {
 		properties := item.GetCloneFeatures()
 		for _, condition := range s.conditions {
-			if flag, err := condition.filterParam.EvaluateByDomainWithItem(userProperties, properties, item); err == nil && flag {
+			// properties is a per-item private clone; inject builtins in place.
+			// The score write below keeps the legacy chained-condition semantics.
+			if flag, err := condition.filterParam.EvaluateByDomainWithItemInPlace(userProperties, properties, item); err == nil && flag {
 				properties["score"] = item.Score
 				result, err := condition.evaluableExpression.Evaluate(properties)
 				if err != nil {

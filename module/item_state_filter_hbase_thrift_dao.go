@@ -134,7 +134,7 @@ func (d *ItemStateFilterHBaseThriftDao) Filter(user *User, items []*Item, ctx *c
 					}
 					if item != nil {
 						if d.filterParam != nil {
-							result, err := d.filterParam.EvaluateByDomainWithItem(userProperties, properties, item)
+							result, err := d.filterParam.EvaluateByDomainWithItemInPlace(userProperties, properties, item)
 							if err != nil {
 								log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterHBaseThriftDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
 							} else if !result {
