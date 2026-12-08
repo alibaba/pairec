@@ -127,6 +127,15 @@ func (r *OnlineHologresVectorRecall) GetCandidateItems(user *module.User, contex
 			if result, ok := algoRet.([]response.AlgoResponse); ok && len(result) > 0 {
 				if userEmbResponse, ok := result[0].(*eas.EasyrecUserEmbResponse); ok {
 					userEmbedding = userEmbResponse.GetUserEmb()
+				} else if embResponse, ok := result[0].(*eas.TorchrecEmbeddingResponse); ok {
+					embeddings := embResponse.GetEmbedding()
+					embeddingList := make([]string, 0, len(embeddings))
+					for _, embedding := range embeddings {
+						embeddingList = append(embeddingList, strconv.FormatFloat(float64(embedding), 'f', -1, 32))
+					}
+					userEmbedding = strings.Join(embeddingList, ",")
+				} else {
+					context.LogError(fmt.Sprintf("requestId=%s\tmodule=OnlineHologresVectorRecall\tname=%s\terror=unexpected response type, got %T", context.RecommendId, r.modelName, result[0]))
 				}
 			}
 			//user.AddProperty(r.modelName+"_embedding", userEmbedding)
