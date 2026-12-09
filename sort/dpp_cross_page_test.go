@@ -1,14 +1,17 @@
 package sort
 
 import (
+	"fmt"
 	"math"
 	"math/rand"
 	"strconv"
+	"strings"
 	"testing"
 
 	"fortio.org/assert"
 	"github.com/alibaba/pairec/v2/context"
 	"github.com/alibaba/pairec/v2/module"
+	"github.com/alibaba/pairec/v2/utils"
 	"github.com/aliyun/aliyun-pairec-config-go-sdk/v2/model"
 	"github.com/goburrow/cache"
 	"gonum.org/v1/gonum/floats"
@@ -188,14 +191,33 @@ func TestDPPWithWindowPrefixEquivalence(t *testing.T) {
 		var S mat.Dense
 		S.Sub(L.Slice(p, p+n, p, p+n), &corr)
 
+		candidateKernel := mat.DenseCopyOf(L.Slice(p, p+n, p, p+n))
 		for _, topN := range []int{2, 5, 9} {
-			got := DPPWithWindowPrefix(&L, topN, 10, p, nil)
-			want := referenceDPP(&S, topN, nil)
-			assert.Equal(t, len(want), len(got))
-			for i := range want {
-				// got holds combined-matrix indices; shift back to candidates
-				if want[i] != got[i]-p {
-					t.Fatalf("seed=%d topN=%d mismatch at %d: want %v got %v", seed, topN, i, want, got)
+			for _, ws := range []int{2, 3, 10} {
+				for _, excluded := range [][]int{nil, {1}} {
+					count := topN
+					if count > n-len(excluded) {
+						count = n - len(excluded)
+					}
+					// Only the first window uses the conditional kernel; later
+					// windows reset diversity but retain every excluded row.
+					want := referenceDPP(&S, utils.MinInt(count, ws), excluded)
+					for len(want) < count {
+						masked := append(append([]int(nil), excluded...), want...)
+						next := referenceDPP(candidateKernel, utils.MinInt(count-len(want), ws), masked)
+						want = append(want, next...)
+					}
+					combinedExcluded := make([]int, len(excluded))
+					for i, row := range excluded {
+						combinedExcluded[i] = p + row
+					}
+					got := DPPWithWindowPrefix(&L, topN, ws, p, combinedExcluded)
+					assertDPPRowContract(t, got, p+n, p, count, combinedExcluded)
+					for i := range want {
+						if i >= len(got) || want[i] != got[i]-p {
+							t.Fatalf("seed=%d topN=%d ws=%d excluded=%v: want %v got %v", seed, topN, ws, excluded, want, got)
+						}
+					}
 				}
 			}
 		}
@@ -225,15 +247,7 @@ func TestDPPWithWindowPrefixExhaustedCandidates(t *testing.T) {
 func TestDPPWithWindowPrefixMultiWindowNoLeak(t *testing.T) {
 	L := randomKernel(12, 7) // 2 prefix rows + 10 candidates
 	got := DPPWithWindowPrefix(L, 8, 3, 2, nil)
-	assert.Equal(t, 8, len(got))
-	seen := make(map[int]bool)
-	for _, idx := range got {
-		if idx < 2 {
-			t.Fatalf("prefix row leaked into result: %v", got)
-		}
-		assert.Equal(t, false, seen[idx])
-		seen[idx] = true
-	}
+	assertDPPRowContract(t, got, 12, 2, 8, nil)
 }
 
 func newCrossPageDPP(crossPage bool) *DPPSort {
@@ -266,6 +280,46 @@ func newScoredItem(s *DPPSort, id string, score float64, vec []float64) *module.
 	return item
 }
 
+func newDPPItems(s *DPPSort, scores []float64, vectors ...[]float64) []*module.Item {
+	items := make([]*module.Item, len(vectors))
+	for i, vec := range vectors {
+		items[i] = newScoredItem(s, "c"+strconv.Itoa(i), scores[i], vec)
+	}
+	return items
+}
+
+func runDPP(t *testing.T, s *DPPSort, items []*module.Item, ctx *context.RecommendContext) []*module.Item {
+	t.Helper()
+	data := SortData{Data: items, Context: ctx}
+	if err := s.Sort(&data); err != nil {
+		t.Fatal(err)
+	}
+	return data.Data.([]*module.Item)
+}
+
+func dppItemIDs(items []*module.Item) []string {
+	ids := make([]string, len(items))
+	for i, item := range items {
+		ids[i] = string(item.Id)
+	}
+	return ids
+}
+
+func assertDPPItems(t *testing.T, items []*module.Item, count int, excluded ...string) {
+	t.Helper()
+	if len(items) != count {
+		t.Fatalf("want %d items, got %v", count, dppItemIDs(items))
+	}
+	seen := make(map[string]bool)
+	for _, item := range items {
+		id := string(item.Id)
+		if !strings.HasPrefix(id, "c") || seen[id] || utils.IndexOf(excluded, id) >= 0 {
+			t.Errorf("invalid, duplicate or excluded item %s in %v", id, dppItemIDs(items))
+		}
+		seen[id] = true
+	}
+}
+
 func newDPPContext(size int, prevIds interface{}) *context.RecommendContext {
 	ctx := context.NewRecommendContext()
 	ctx.Size = size
@@ -285,27 +339,18 @@ var (
 	dppVecD = []float64{0, 0, 0, 1}
 )
 
-// TestDPPSortCrossPageConditioning verifies the prefix actually diversifies:
-// the candidate aligned with the previous-page item loses its top spot even
-// though it has the highest relevance score.
+// Conditioning must demote an aligned candidate despite its higher score.
 func TestDPPSortCrossPageConditioning(t *testing.T) {
 	newItems := func(s *DPPSort) []*module.Item {
-		return []*module.Item{
-			newScoredItem(s, "c0", 3, dppVecA),
-			newScoredItem(s, "c1", 2, dppVecB),
-			newScoredItem(s, "c2", 1, dppVecC),
-			newScoredItem(s, "c3", 0.5, dppVecD),
-		}
+		return newDPPItems(s, []float64{3, 2, 1, 0.5}, dppVecA, dppVecB, dppVecC, dppVecD)
 	}
 
 	t.Run("prefix_pushes_similar_candidate_down", func(t *testing.T) {
 		s := newCrossPageDPP(true)
 		putNormalizedEmb(s, "p1", dppVecA)
 		ctx := newDPPContext(4, []interface{}{"p1"})
-		sortData := SortData{Data: newItems(s), Context: ctx}
-		assert.Equal(t, nil, s.Sort(&sortData))
-		result := sortData.Data.([]*module.Item)
-		assert.Equal(t, 4, len(result))
+		result := runDPP(t, s, newItems(s), ctx)
+		assertDPPItems(t, result, 4)
 		assert.Equal(t, "c1", string(result[0].Id))
 		for _, item := range result[:3] {
 			if string(item.Id) == "c0" {
@@ -317,9 +362,7 @@ func TestDPPSortCrossPageConditioning(t *testing.T) {
 	t.Run("no_prev_param_keeps_score_order", func(t *testing.T) {
 		s := newCrossPageDPP(true)
 		ctx := newDPPContext(4, nil)
-		sortData := SortData{Data: newItems(s), Context: ctx}
-		assert.Equal(t, nil, s.Sort(&sortData))
-		result := sortData.Data.([]*module.Item)
+		result := runDPP(t, s, newItems(s), ctx)
 		assert.Equal(t, "c0", string(result[0].Id))
 	})
 
@@ -327,9 +370,7 @@ func TestDPPSortCrossPageConditioning(t *testing.T) {
 		s := newCrossPageDPP(false)
 		putNormalizedEmb(s, "p1", dppVecA)
 		ctx := newDPPContext(4, []interface{}{"p1"})
-		sortData := SortData{Data: newItems(s), Context: ctx}
-		assert.Equal(t, nil, s.Sort(&sortData))
-		result := sortData.Data.([]*module.Item)
+		result := runDPP(t, s, newItems(s), ctx)
 		assert.Equal(t, "c0", string(result[0].Id))
 	})
 
@@ -339,12 +380,7 @@ func TestDPPSortCrossPageConditioning(t *testing.T) {
 			s := newCrossPageDPP(true)
 			putNormalizedEmb(s, "p1", dppVecA)
 			ctx := newDPPContext(4, []interface{}{"p1"})
-			sortData := SortData{Data: newItems(s), Context: ctx}
-			assert.Equal(t, nil, s.Sort(&sortData))
-			var ids []string
-			for _, item := range sortData.Data.([]*module.Item) {
-				ids = append(ids, string(item.Id))
-			}
+			ids := dppItemIDs(runDPP(t, s, newItems(s), ctx))
 			if run == 0 {
 				first = ids
 			} else {
@@ -354,39 +390,21 @@ func TestDPPSortCrossPageConditioning(t *testing.T) {
 	})
 }
 
-// TestDPPSortCrossPageDuplicateMasked ensures a candidate already shown on the
-// previous page never reappears, even through the epsilon-break fallback fill.
+// Identical embeddings exercise deduplication through epsilon fallback fill.
 func TestDPPSortCrossPageDuplicateMasked(t *testing.T) {
 	s := newCrossPageDPP(true)
 	putNormalizedEmb(s, "p1", dppVecA)
 	// identical embeddings force the epsilon break and the input-order fill
-	items := []*module.Item{
-		newScoredItem(s, "c0", 3, dppVecA),
-		newScoredItem(s, "c1", 2, dppVecA),
-		newScoredItem(s, "c2", 1, dppVecA),
-		newScoredItem(s, "c3", 0.5, dppVecA),
-	}
+	items := newDPPItems(s, []float64{3, 2, 1, 0.5}, dppVecA, dppVecA, dppVecA, dppVecA)
 	ctx := newDPPContext(3, []interface{}{"p1", "c0"})
-	sortData := SortData{Data: items, Context: ctx}
-	assert.Equal(t, nil, s.Sort(&sortData))
-	result := sortData.Data.([]*module.Item)
-	assert.Equal(t, 3, len(result))
-	for _, item := range result {
-		if string(item.Id) == "c0" {
-			t.Fatalf("previous page candidate leaked into result: %v", result)
-		}
-	}
+	result := runDPP(t, s, items, ctx)
+	assertDPPItems(t, result, 3, "c0")
 }
 
-// TestDPPSortCrossPageDegeneratePrefix covers near-duplicate and zero-vector
-// history entries: they are skipped without aborting the run or leaking NaN.
+// Degenerate or dimension-mismatched history must not consume output quota.
 func TestDPPSortCrossPageDegeneratePrefix(t *testing.T) {
 	newItems := func(s *DPPSort) []*module.Item {
-		return []*module.Item{
-			newScoredItem(s, "c0", 3, dppVecA),
-			newScoredItem(s, "c1", 2, dppVecB),
-			newScoredItem(s, "c2", 1, dppVecC),
-		}
+		return newDPPItems(s, []float64{3, 2, 1}, dppVecA, dppVecB, dppVecC)
 	}
 
 	t.Run("duplicate_history_entries", func(t *testing.T) {
@@ -394,9 +412,7 @@ func TestDPPSortCrossPageDegeneratePrefix(t *testing.T) {
 		putNormalizedEmb(s, "p1", dppVecA)
 		putNormalizedEmb(s, "p2", dppVecA)
 		ctx := newDPPContext(3, []interface{}{"p1", "p2"})
-		sortData := SortData{Data: newItems(s), Context: ctx}
-		assert.Equal(t, nil, s.Sort(&sortData))
-		result := sortData.Data.([]*module.Item)
+		result := runDPP(t, s, newItems(s), ctx)
 		assert.Equal(t, 3, len(result))
 		assert.Equal(t, "c1", string(result[0].Id))
 	})
@@ -406,9 +422,7 @@ func TestDPPSortCrossPageDegeneratePrefix(t *testing.T) {
 		// bypass putNormalizedEmb: cache a raw zero vector, which loads as NaN
 		s.embCache.Put("p1", []float64{0, 0, 0, 0})
 		ctx := newDPPContext(3, []interface{}{"p1"})
-		sortData := SortData{Data: newItems(s), Context: ctx}
-		assert.Equal(t, nil, s.Sort(&sortData))
-		result := sortData.Data.([]*module.Item)
+		result := runDPP(t, s, newItems(s), ctx)
 		assert.Equal(t, 3, len(result))
 		assert.Equal(t, "c0", string(result[0].Id))
 	})
@@ -417,74 +431,52 @@ func TestDPPSortCrossPageDegeneratePrefix(t *testing.T) {
 		s := newCrossPageDPP(true)
 		putNormalizedEmb(s, "p1", []float64{1, 0})
 		ctx := newDPPContext(3, []interface{}{"p1"})
-		sortData := SortData{Data: newItems(s), Context: ctx}
-		assert.Equal(t, nil, s.Sort(&sortData))
-		result := sortData.Data.([]*module.Item)
+		result := runDPP(t, s, newItems(s), ctx)
 		assert.Equal(t, 3, len(result))
 		assert.Equal(t, "c0", string(result[0].Id))
 	})
 }
 
-// TestDPPSortCrossPageMultiWindow exercises ctx.Size > windowSize with a
-// prefix: later windows must not select the prefix rows (negative index panic).
+// Later windows must retain both prefix-row and previous-candidate exclusions.
 func TestDPPSortCrossPageMultiWindow(t *testing.T) {
-	s := newCrossPageDPP(true)
-	s.windowSize = 2
-	putNormalizedEmb(s, "p1", dppVecA)
-	vecs := [][]float64{dppVecB, dppVecC, dppVecD, {1, 1, 0, 0}, {0, 1, 1, 0}, {0, 0, 1, 1}}
-	var items []*module.Item
-	for i, vec := range vecs {
-		items = append(items, newScoredItem(s, "c"+strconv.Itoa(i), float64(6-i), vec))
-	}
-	ctx := newDPPContext(5, []interface{}{"p1"})
-	sortData := SortData{Data: items, Context: ctx}
-	assert.Equal(t, nil, s.Sort(&sortData))
-	result := sortData.Data.([]*module.Item)
-	assert.Equal(t, 5, len(result))
-	seen := make(map[string]bool)
-	for _, item := range result {
-		id := string(item.Id)
-		assert.Equal(t, false, seen[id])
-		seen[id] = true
-		assert.Equal(t, true, len(id) > 0 && id[0] == 'c')
+	for _, tc := range []struct {
+		name     string
+		prev     []string
+		excluded []string
+	}{
+		{"prefix_only", []string{"p1"}, nil},
+		{"duplicate_masked", []string{"p1", "c0"}, []string{"c0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newCrossPageDPP(true)
+			s.windowSize = 2
+			putNormalizedEmb(s, "p1", dppVecA)
+			items := newDPPItems(s, []float64{6, 5, 4, 3, 2, 1}, dppVecB, dppVecC, dppVecD,
+				[]float64{1, 1, 0, 0}, []float64{0, 1, 1, 0}, []float64{0, 0, 1, 1})
+			result := runDPP(t, s, items, newDPPContext(5, tc.prev))
+			assertDPPItems(t, result, 5, tc.excluded...)
+		})
 	}
 }
 
-// TestDPPSortCrossPageAllCandidatesMasked pins the worst-case input: previous
-// page ids leave fewer selectable candidates than ctx.Size. The whole DPP run
-// is skipped and the original order is returned instead of a shorter page.
+// Insufficient selectable candidates retain the complete original order.
 func TestDPPSortCrossPageAllCandidatesMasked(t *testing.T) {
-	newItems := func(s *DPPSort) []*module.Item {
-		return []*module.Item{
-			newScoredItem(s, "c0", 3, dppVecA),
-			newScoredItem(s, "c1", 2, dppVecB),
-			newScoredItem(s, "c2", 1, dppVecC),
-		}
+	for _, tc := range []struct {
+		name string
+		prev []string
+	}{
+		{"all_masked_falls_back", []string{"p1", "c0", "c1", "c2"}},
+		{"partially_masked_falls_back", []string{"p1", "c0", "c1"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newCrossPageDPP(true)
+			putNormalizedEmb(s, "p1", dppVecA)
+			items := newDPPItems(s, []float64{3, 2, 1}, dppVecA, dppVecB, dppVecC)
+			result := runDPP(t, s, items, newDPPContext(3, tc.prev))
+			assertDPPItems(t, result, 3)
+			assert.Equal(t, []string{"c0", "c1", "c2"}, dppItemIDs(result))
+		})
 	}
-	assertOriginalOrder := func(t *testing.T, result []*module.Item) {
-		assert.Equal(t, 3, len(result))
-		for i, id := range []string{"c0", "c1", "c2"} {
-			assert.Equal(t, id, string(result[i].Id))
-		}
-	}
-
-	t.Run("all_masked_falls_back", func(t *testing.T) {
-		s := newCrossPageDPP(true)
-		putNormalizedEmb(s, "p1", dppVecA)
-		ctx := newDPPContext(3, []interface{}{"p1", "c0", "c1", "c2"})
-		sortData := SortData{Data: newItems(s), Context: ctx}
-		assert.Equal(t, nil, s.Sort(&sortData))
-		assertOriginalOrder(t, sortData.Data.([]*module.Item))
-	})
-
-	t.Run("partially_masked_falls_back", func(t *testing.T) {
-		s := newCrossPageDPP(true)
-		putNormalizedEmb(s, "p1", dppVecA)
-		ctx := newDPPContext(3, []interface{}{"p1", "c0", "c1"})
-		sortData := SortData{Data: newItems(s), Context: ctx}
-		assert.Equal(t, nil, s.Sort(&sortData))
-		assertOriginalOrder(t, sortData.Data.([]*module.Item))
-	})
 }
 
 // TestDPPSortCrossPageOutputCount checks the prefix never consumes output
@@ -500,21 +492,420 @@ func TestDPPSortCrossPageOutputCount(t *testing.T) {
 	}
 	prevIds = append(prevIds, "p0") // duplicate id
 
-	var items []*module.Item
-	vecs := [][]float64{dppVecB, dppVecC, dppVecD, {1, 1, 0, 0}, {0, 1, 1, 0}, {0, 0, 1, 1}}
-	for i, vec := range vecs {
-		items = append(items, newScoredItem(s, "c"+strconv.Itoa(i), float64(6-i), vec))
-	}
+	items := newDPPItems(s, []float64{6, 5, 4, 3, 2, 1}, dppVecB, dppVecC, dppVecD,
+		[]float64{1, 1, 0, 0}, []float64{0, 1, 1, 0}, []float64{0, 0, 1, 1})
 	ctx := newDPPContext(5, prevIds)
-	sortData := SortData{Data: items, Context: ctx}
-	assert.Equal(t, nil, s.Sort(&sortData))
-	result := sortData.Data.([]*module.Item)
-	assert.Equal(t, 5, len(result))
-	seen := make(map[string]bool)
-	for _, item := range result {
+	result := runDPP(t, s, items, ctx)
+	assertDPPItems(t, result, 5)
+}
+
+// kernelWithDiagonals builds a PSD kernel with prescribed diagonal weights;
+// with identical=true every row after the first shares one feature vector so
+// greedy gains collapse and the epsilon-break fallback fill takes over.
+func kernelWithDiagonals(n int, seed int64, diag map[int]float64, identical bool) *mat.Dense {
+	rng := rand.New(rand.NewSource(seed))
+	dim := 8
+	f := mat.NewDense(n, dim, nil)
+	for i := 0; i < n; i++ {
+		for j := 0; j < dim; j++ {
+			if identical && i > 0 {
+				f.Set(i, j, float64(j+1)/float64(dim))
+			} else {
+				f.Set(i, j, rng.NormFloat64())
+			}
+		}
+	}
+	var sim mat.Dense
+	sim.Mul(f, f.T())
+	d := mat.NewDense(n, n, nil)
+	for i := 0; i < n; i++ {
+		w := 0.5 + rng.Float64()
+		if v, ok := diag[i]; ok {
+			w = v
+		}
+		d.Set(i, i, w)
+	}
+	var k mat.Dense
+	k.Mul(d, &sim)
+	k.Mul(&k, d)
+	return &k
+}
+
+// Masking must survive full/remainder windows, absent history and fallback fill.
+func TestDPPWithWindowPrefixMultiWindowKeepsPrevExisted(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		n, topN, prefix, masked int
+		identical               bool
+	}{
+		{"second_full_window", 7, 4, 1, 1, false},
+		{"remainder_window", 7, 5, 1, 1, false},
+		{"no_prefix_with_prev_existed", 6, 5, 0, 0, false},
+		{"epsilon_fallback_fill", 7, 4, 1, 1, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			diag := map[int]float64{tc.masked: 10}
+			if tc.identical {
+				diag[tc.masked] = 0.9
+				for i := 2; i < tc.n; i++ {
+					diag[i] = 1
+				}
+			}
+			L := kernelWithDiagonals(tc.n, 5, diag, tc.identical)
+			excluded := []int{tc.masked}
+			got := DPPWithWindowPrefix(L, tc.topN, 2, tc.prefix, excluded)
+			assertDPPRowContract(t, got, tc.n, tc.prefix, tc.topN, excluded)
+		})
+	}
+}
+
+// Non-finite kernels must never leak prefix rows into the result.
+func TestDPPWithWindowPrefixNonFiniteKernel(t *testing.T) {
+	cases := []struct {
+		name string
+		diag map[int]float64
+	}{
+		{"prefix_nan", map[int]float64{0: math.NaN()}},
+		{"prefix_inf", map[int]float64{0: math.Inf(1)}},
+		{"candidate_inf", map[int]float64{3: math.Inf(1)}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			L := kernelWithDiagonals(7, 5, tc.diag, false)
+			got := DPPWithWindowPrefix(L, 4, 2, 1, nil)
+			assertDPPRowContract(t, got, 7, 1, 4, nil)
+		})
+	}
+}
+
+// A non-finite history hook must degrade without poisoning the result.
+func TestDPPSortCrossPageNonFiniteHistory(t *testing.T) {
+	embeddingHooks["st_cross_page_nan_hook"] = func(ctx *context.RecommendContext, item *module.Item) []float64 {
+		if strings.HasPrefix(string(item.Id), "p") {
+			return []float64{math.NaN()}
+		}
+		return []float64{0.5}
+	}
+	defer delete(embeddingHooks, "st_cross_page_nan_hook")
+
+	s := newCrossPageDPP(true)
+	s.embeddingHookNames = []string{"st_cross_page_nan_hook"}
+	putNormalizedEmb(s, "p1", dppVecA)
+	items := newDPPItems(s, []float64{3, 2, 1, 0.5}, dppVecA, dppVecB, dppVecC, dppVecD)
+	ctx := newDPPContext(4, []interface{}{"p1"})
+	result := runDPP(t, s, items, ctx)
+	assertDPPItems(t, result, 4)
+}
+
+// Both exp overflow and finite weights whose square overflows retain input order.
+func TestDPPSortCrossPageOverflowScores(t *testing.T) {
+	if math.IsInf(math.Exp(500), 0) || !math.IsInf(math.Exp(500)*math.Exp(500), 0) {
+		t.Fatal("invalid overflow fixture")
+	}
+	for _, tc := range []struct {
+		name         string
+		scores       []float64
+		vectors      [][]float64
+		size, window int
+	}{
+		{"exp_overflow", []float64{1000, 2, 1, 0.5}, [][]float64{dppVecA, dppVecB, dppVecC, dppVecD}, 4, 10},
+		{"squared_weight_remainder", []float64{500, 500, 500, 500}, [][]float64{dppVecB, dppVecC, dppVecD, dppVecA}, 3, 2},
+		{"squared_weight_full_window", []float64{500, 500, 500, 500}, [][]float64{dppVecB, dppVecC, dppVecD, dppVecA}, 4, 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newCrossPageDPP(true)
+			s.windowSize = tc.window
+			putNormalizedEmb(s, "p1", dppVecA)
+			items := newDPPItems(s, tc.scores, tc.vectors...)
+			result := runDPP(t, s, items, newDPPContext(tc.size, []string{"p1"}))
+			// The fallback keeps all input items; response truncation is downstream.
+			assertDPPItems(t, result, 4)
+			assert.Equal(t, []string{"c0", "c1", "c2", "c3"}, dppItemIDs(result))
+		})
+	}
+}
+
+// Masked candidates still reduce the quota when no history row survives.
+func TestDPPWithWindowPrefixClampWithoutPrefix(t *testing.T) {
+	L := kernelWithDiagonals(6, 5, nil, false)
+	got := DPPWithWindowPrefix(L, 5, 2, 0, []int{0, 1, 2, 3, 4})
+	assert.Equal(t, 1, len(got))
+	assert.Equal(t, 5, got[0])
+}
+
+// newDPPContextWithWindowParam injects dpp_window_size through the real AB
+// experiment-param path (ExpGroupConfig -> Init -> GetExperimentParams).
+func newDPPContextWithWindowParam(size int, prevIds interface{}, windowSize int) *context.RecommendContext {
+	ctx := newDPPContext(size, prevIds)
+	er := model.NewExperimentResult("test", nil)
+	// Init dereferences GlobalSceneExperimentResult for non-global scenes
+	er.GlobalSceneExperimentResult = model.NewExperimentResult(model.GlobalSceneName, nil)
+	er.Layers = []*model.Layer{{LayerId: 1, LayerName: "L1"}}
+	er.AddMatchExperimentGroup("L1", &model.ExperimentGroup{
+		ExpGroupId:     1,
+		ExpGroupConfig: `{"dpp_window_size": ` + strconv.Itoa(windowSize) + `}`,
+	})
+	er.Init()
+	ctx.ExperimentResult = er
+	return ctx
+}
+
+// Invalid AB window sizes fall back to the configured window without panic.
+func TestDPPSortInvalidWindowParam(t *testing.T) {
+	for _, ws := range []int{-1, 0} {
+		t.Run(strconv.Itoa(ws), func(t *testing.T) {
+			s := newCrossPageDPP(true)
+			s.windowSize = 2
+			putNormalizedEmb(s, "p1", dppVecA)
+			items := newDPPItems(s, []float64{3, 2, 1, 0.5}, dppVecB, dppVecC, dppVecD, []float64{1, 1, 0, 0})
+			ctx := newDPPContextWithWindowParam(4, []interface{}{"p1"}, ws)
+			assertDPPItems(t, runDPP(t, s, items, ctx), 4)
+		})
+	}
+}
+
+// Mixed NaN/finite scores must preserve output count and uniqueness.
+func TestDPPSortCrossPageNaNCandidateScore(t *testing.T) {
+	s := newCrossPageDPP(true)
+	putNormalizedEmb(s, "p1", dppVecA)
+	items := newDPPItems(s, []float64{math.NaN(), 2, 1}, dppVecB, dppVecC, dppVecD)
+	ctx := newDPPContext(3, []interface{}{"p1"})
+	assertDPPItems(t, runDPP(t, s, items, ctx), 3)
+}
+
+func assertDPPRowContract(t *testing.T, rows []int, n, prefixCount, count int, excluded []int) {
+	t.Helper()
+	if len(rows) != count {
+		t.Errorf("want %d rows, got %v", count, rows)
+	}
+	seen := make(map[int]bool)
+	for _, row := range rows {
+		if row < prefixCount || row >= n || indexOf(excluded, row) >= 0 || seen[row] {
+			t.Errorf("invalid, excluded or duplicate row %d in %v (prefix=%d, excluded=%v)", row, rows, prefixCount, excluded)
+		}
+		seen[row] = true
+	}
+}
+
+// Later windows must not revive masked prefix rows when every gain is NaN.
+func TestDPPWithWindowPrefixPoisonedLaterWindows(t *testing.T) {
+	for _, topN := range []int{3, 4, 5} {
+		t.Run(strconv.Itoa(topN), func(t *testing.T) {
+			data := make([]float64, 36)
+			for i := range data {
+				data[i] = math.NaN()
+			}
+			L := mat.NewDense(6, 6, data)
+			got := DPPWithWindowPrefix(L, topN, 2, 1, nil)
+			assertDPPRowContract(t, got, 6, 1, topN, nil)
+		})
+	}
+}
+
+// Rejected history rows must not disable candidate masking on a poisoned kernel.
+func TestDPPSortCrossPageNoPrefixPoisonedMask(t *testing.T) {
+	s := newCrossPageDPP(true)
+	s.windowSize = 2
+	items := newDPPItems(s, []float64{math.NaN(), 3, 2, 1}, dppVecA, dppVecB, dppVecC, dppVecD)
+	s.embCache.Put("c0", []float64{math.NaN(), 0, 0, 0})
+	result := runDPP(t, s, items, newDPPContext(3, []interface{}{"c0"}))
+	assertDPPItems(t, result, 3, "c0")
+}
+
+// Duplicate or invalid exclusions must not subtract availability twice.
+func TestDPPWithWindowPrefixExclusionSetAccounting(t *testing.T) {
+	for _, excluded := range [][]int{{1, 1}, {1, 99}, {-1, 1, 99}, {1, 1, 1, 1, 1, 1, 1}} {
+		t.Run(fmt.Sprint(excluded), func(t *testing.T) {
+			defer func() {
+				if r := recover(); r != nil {
+					t.Errorf("invalid exclusion accounting caused panic: %v", r)
+				}
+			}()
+			L := kernelWithDiagonals(6, 5, nil, false)
+			got := DPPWithWindowPrefix(L, 5, 2, 0, excluded)
+			assertDPPRowContract(t, got, 6, 0, 5, []int{1})
+		})
+	}
+}
+
+func TestDPPCrossPageMaskSliceIsolation(t *testing.T) {
+	for _, prefixCount := range []int{0, 2} {
+		backing := []int{3, 4, 88, 99}
+		selected := backing[:2]
+		masked := maskExcludedRows(selected, prefixCount, []int{5})
+		masked[0] = 77
+		assert.Equal(t, []int{3, 4, 88, 99}, backing)
+	}
+}
+
+// Validate history hooks once, retaining finite rows without mutating cache.
+func TestDPPCrossPageHistoryHookRowsAndCacheIsolation(t *testing.T) {
+	calls := make(map[string]int)
+	name := "st_history_rows_audit"
+	embeddingHooks[name] = func(ctx *context.RecommendContext, item *module.Item) []float64 {
 		id := string(item.Id)
-		assert.Equal(t, false, seen[id])
-		seen[id] = true
-		assert.Equal(t, false, len(id) > 0 && id[0] == 'p')
+		calls[id]++
+		switch id {
+		case "p_nan":
+			return []float64{math.NaN()}
+		case "p_inf":
+			return []float64{math.Inf(1)}
+		case "p_dim":
+			return []float64{1, 2}
+		default:
+			if calls[id] > 1 && strings.HasPrefix(id, "p_") {
+				t.Errorf("history hook called twice for %s", id)
+			}
+			return []float64{0.5}
+		}
+	}
+	defer delete(embeddingHooks, name)
+	s := newCrossPageDPP(true)
+	s.embeddingHookNames = []string{name}
+	ids := []string{"p_good", "p_nan", "p_inf", "p_dim"}
+	for _, id := range ids {
+		putNormalizedEmb(s, id, dppVecA)
+	}
+	items := newDPPItems(s, []float64{3, 2, 1}, dppVecB, dppVecC, dppVecD)
+	ctx := newDPPContext(3, ids)
+	if _, err := s.loadEmbeddingCache(ctx, items); err != nil {
+		t.Fatal(err)
+	}
+	rows, excluded := s.loadCrossPageRows(ctx, items, 10, 5)
+	if len(rows) != 1 || len(excluded) != 0 {
+		t.Fatalf("unexpected retained history: excluded=%v rows=%v", excluded, rows)
+	}
+	if len(rows[0]) != 6 || hasNonFinite(rows[0]) {
+		t.Fatalf("invalid prepared feature row: %v", rows)
+	}
+	if _, err := s.kernelMatrix(ctx, items, 5, true, rows); err != nil {
+		t.Fatal(err)
+	}
+	for _, id := range ids {
+		if calls[id] != 1 {
+			t.Errorf("history %s hook calls=%d", id, calls[id])
+		}
+		cached, ok := s.embCache.GetIfPresent(id)
+		if !ok {
+			t.Fatalf("missing cache entry %s", id)
+		}
+		assert.Equal(t, dppVecA, s.loadEmbedding(cached))
+	}
+}
+
+// Exercise the cross-product of history size, candidate count, exclusions,
+// kernel rank, window size and output quota using valid finite inputs.
+func TestDPPWithWindowPrefixFiniteContractMatrix(t *testing.T) {
+	for _, p := range []int{0, 1, 3} {
+		for _, n := range []int{1, 3, 8} {
+			for _, degenerate := range []bool{false, true} {
+				for _, seed := range []int64{1, 7, 42} {
+					L := kernelWithDiagonals(p+n, seed, nil, degenerate)
+					for _, excludeFirst := range []bool{false, true} {
+						var excluded []int
+						if excludeFirst {
+							excluded = []int{p}
+						}
+						for _, requested := range []int{1, n, n + 2} {
+							if p == 0 && !excludeFirst && requested > n {
+								// The no-history legacy path deliberately keeps its
+								// over-request duplicate-index behavior.
+								continue
+							}
+							count := utils.MinInt(requested, n-len(excluded))
+							for _, ws := range []int{1, 2, 3, 10} {
+								t.Run(fmt.Sprintf("p%d_n%d_rank1%t_s%d_mask%t_top%d_ws%d", p, n, degenerate, seed, excludeFirst, requested, ws), func(t *testing.T) {
+									got := DPPWithWindowPrefix(L, requested, ws, p, excluded)
+									assertDPPRowContract(t, got, p+n, p, count, excluded)
+								})
+							}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Missing or unusable history is allowed to degrade, but the historic abort
+// and retrieve-id bypass paths must retain their original behavior.
+func TestDPPCrossPageBypassContracts(t *testing.T) {
+	t.Run("abort_keeps_score_sort", func(t *testing.T) {
+		s := newCrossPageDPP(true)
+		s.abortRunCnt = 3
+		items := []*module.Item{module.NewItem("c0"), module.NewItem("c1")}
+		items[0].Score, items[1].Score = 1, 2
+		result := runDPP(t, s, items, newDPPContext(2, []string{"c1"}))
+		assert.Equal(t, []string{"c1", "c0"}, dppItemIDs(result))
+	})
+	t.Run("excluded_recall_is_appended_unchanged", func(t *testing.T) {
+		s := newCrossPageDPP(true)
+		s.filterRetrieveIds = []string{"bypass"}
+		items := newDPPItems(s, []float64{3, 2, 1}, dppVecA, dppVecB, dppVecC)
+		items[0].RetrieveId = "bypass"
+		result := runDPP(t, s, items, newDPPContext(2, []string{"c0"}))
+		assertDPPItems(t, result, 3)
+		assert.Equal(t, module.ItemId("c0"), result[len(result)-1].Id)
+	})
+}
+
+func TestDPPSortKernelMatrixCompatibility(t *testing.T) {
+	s := newCrossPageDPP(false)
+	// Bind the original public signature so incompatible changes fail at
+	// compile time, even if all internal callers were updated together.
+	var build func(*context.RecommendContext, []*module.Item, int, bool) (*mat.Dense, error) = s.KernelMatrix
+	items := newDPPItems(s, []float64{2, 1}, dppVecA, dppVecB)
+	L, err := build(newDPPContext(2, nil), items, 4, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	n, m := L.Dims()
+	if n != 2 || m != 2 || hasNonFinite(L.RawMatrix().Data) {
+		t.Fatalf("unexpected legacy kernel: %v", L)
+	}
+	for i, score := range []float64{2, 1} {
+		if math.Abs(L.At(i, i)-math.Exp(2*score)) > 1e-12 {
+			t.Errorf("legacy diagonal changed at %d: %g", i, L.At(i, i))
+		}
+	}
+}
+
+func TestDPPGreedyNoPrefixNonFiniteEquivalence(t *testing.T) {
+	for _, value := range []float64{math.NaN(), math.Inf(1), math.Inf(-1)} {
+		data := make([]float64, 36)
+		for i := range data {
+			data[i] = value
+		}
+		L := mat.NewDense(6, 6, data)
+		for _, topN := range []int{1, 3, 8} {
+			for _, ws := range []int{1, 2, 4} {
+				assert.Equal(t, referenceDPPWithWindow(L, topN, ws), DPPWithWindow(L, topN, ws))
+			}
+		}
+	}
+}
+
+// Even when intermediate arithmetic overflows, every window must return
+// distinct candidate rows outside the persistent exclusion set.
+func TestDPPWithWindowPrefixAbnormalContractMatrix(t *testing.T) {
+	for _, p := range []int{0, 1, 2} {
+		for _, value := range []float64{math.NaN(), math.Inf(1), math.Inf(-1), math.MaxFloat64} {
+			for _, all := range []bool{false, true} {
+				for _, ws := range []int{2, 3, 10} {
+					t.Run(fmt.Sprintf("p%d_v%g_all%t_ws%d", p, value, all, ws), func(t *testing.T) {
+						L := kernelWithDiagonals(p+7, 5, nil, false)
+						if all {
+							for i := range L.RawMatrix().Data {
+								L.RawMatrix().Data[i] = value
+							}
+						} else {
+							L.Set(p+6, p+6, value)
+						}
+						got := DPPWithWindowPrefix(L, 6, ws, p, []int{p})
+						assertDPPRowContract(t, got, p+7, p, 6, []int{p})
+					})
+				}
+			}
+		}
 	}
 }
