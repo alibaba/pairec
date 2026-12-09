@@ -9,7 +9,6 @@ import (
 
 	"github.com/alibaba/pairec/v2/algorithm/eas/easyrec"
 	"github.com/alibaba/pairec/v2/algorithm/response"
-	"github.com/alibaba/pairec/v2/log"
 	"github.com/alibaba/pairec/v2/utils"
 )
 
@@ -666,6 +665,7 @@ type TorchrecEmbeddingResponse struct {
 	multiEmbeddings [][]float32
 	embeddings      []float32
 	dimSize         int
+	outputCount     int
 	passThroughData map[string]string
 }
 
@@ -691,6 +691,9 @@ func (r *TorchrecEmbeddingResponse) GetEmbeddingSize() int {
 	return r.dimSize
 }
 
+// Preserve the original tensor count so consumers can reject ambiguous outputs.
+func (r *TorchrecEmbeddingResponse) GetOutputCount() int { return r.outputCount }
+
 // GetPassThroughData returns the pass-through map carried from EAS PBResponse,
 // e.g. model_version configured by the model service side.
 func (r *TorchrecEmbeddingResponse) GetPassThroughData() map[string]string {
@@ -704,15 +707,6 @@ func torchrecEmbeddingResponseFunc(data interface{}) (ret []response.AlgoRespons
 		return
 	}
 	outputs := resp.GetMapOutputs()
-	// Map iteration order is random, so with multiple outputs the selected
-	// tensor is nondeterministic; warn but keep the legacy behavior.
-	if len(outputs) > 1 {
-		names := make([]string, 0, len(outputs))
-		for name := range outputs {
-			names = append(names, name)
-		}
-		log.Warning(fmt.Sprintf("torchrecEmbeddingResponseFunc got %d outputs %v, the selected one is nondeterministic", len(outputs), names))
-	}
 	var embeddings []float32
 	var dimSize int
 	for _, arrayProto := range outputs {
@@ -729,6 +723,7 @@ func torchrecEmbeddingResponseFunc(data interface{}) (ret []response.AlgoRespons
 	ret = append(ret, &TorchrecEmbeddingResponse{
 		embeddings:      embeddings,
 		dimSize:         dimSize,
+		outputCount:     len(outputs),
 		passThroughData: resp.GetPassThroughData(),
 	})
 
@@ -741,9 +736,6 @@ func torchrecMultiEmbeddingResponseFunc(data interface{}) ([]response.AlgoRespon
 		return nil, fmt.Errorf("multi-embedding response is not TorchRecPBResponse")
 	}
 	outputs := resp.GetMapOutputs()
-	if len(outputs) > 1 {
-		log.Warning(fmt.Sprintf("multi-embedding response got %d outputs, the selected one is nondeterministic", len(outputs)))
-	}
 	for output, tensor := range outputs {
 		if tensor == nil || tensor.ArrayShape == nil {
 			return nil, fmt.Errorf("multi-embedding output %q is missing its tensor or shape", output)
@@ -770,7 +762,7 @@ func torchrecMultiEmbeddingResponseFunc(data interface{}) ([]response.AlgoRespon
 			}
 			multiEmbeddings[i] = row
 		}
-		return []response.AlgoResponse{&TorchrecEmbeddingResponse{multiEmbeddings: multiEmbeddings, dimSize: int(d), passThroughData: resp.GetPassThroughData()}}, nil
+		return []response.AlgoResponse{&TorchrecEmbeddingResponse{multiEmbeddings: multiEmbeddings, dimSize: int(d), outputCount: len(outputs), passThroughData: resp.GetPassThroughData()}}, nil
 	}
 	return nil, fmt.Errorf("multi-embedding response has no output")
 }

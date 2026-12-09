@@ -1,6 +1,7 @@
 package eas
 
 import (
+	"reflect"
 	"testing"
 
 	"github.com/alibaba/pairec/v2/algorithm/eas/easyrec"
@@ -29,13 +30,12 @@ func TestTorchrecEmbeddingResponseFuncSingleOutput(t *testing.T) {
 	if !ok {
 		t.Fatalf("unexpected response type %T", ret[0])
 	}
-	if len(emb.GetEmbedding()) != 4 || emb.GetEmbeddingSize() != 4 {
+	if len(emb.GetEmbedding()) != 4 || emb.GetEmbeddingSize() != 4 || emb.GetOutputCount() != 1 {
 		t.Fatalf("embedding mismatch: %v dim=%d", emb.GetEmbedding(), emb.GetEmbeddingSize())
 	}
 }
 
-// Multiple outputs only warn: the legacy first-entry parsing stays intact,
-// so the response still parses (which tensor is picked remains random).
+// Public parsers preserve first-entry selection; consumers enforce their own contract.
 func TestTorchrecEmbeddingResponseFuncKeepsLegacyOnMultipleOutputs(t *testing.T) {
 	resp := &easyrec.TorchRecPBResponse{
 		MapOutputs: map[string]*easyrec.ArrayProto{
@@ -48,8 +48,8 @@ func TestTorchrecEmbeddingResponseFuncKeepsLegacyOnMultipleOutputs(t *testing.T)
 		if err != nil {
 			t.Fatalf("legacy behavior must be preserved, got error: %v", err)
 		}
-		if _, ok := ret[0].(*TorchrecEmbeddingResponse); !ok {
-			t.Fatalf("unexpected response type %T", ret[0])
+		if emb, ok := ret[0].(*TorchrecEmbeddingResponse); !ok || emb.GetOutputCount() != 2 {
+			t.Fatalf("unexpected response or lost output count: %v", ret)
 		}
 	}
 }
@@ -66,8 +66,8 @@ func TestTorchrecMultiEmbeddingResponseFuncKeepsLegacyOnMultipleOutputs(t *testi
 		if err != nil {
 			t.Fatalf("legacy behavior must be preserved, got error: %v", err)
 		}
-		if _, ok := ret[0].(*TorchrecEmbeddingResponse); !ok {
-			t.Fatalf("unexpected response type %T", ret[0])
+		if emb, ok := ret[0].(*TorchrecEmbeddingResponse); !ok || emb.GetOutputCount() != 2 {
+			t.Fatalf("unexpected response or lost output count: %v", ret)
 		}
 	}
 }
@@ -88,7 +88,44 @@ func TestTorchrecMultiEmbeddingResponseFuncSingleOutput(t *testing.T) {
 		t.Fatalf("unexpected response type %T", ret[0])
 	}
 	rows := emb.GetEmbeddings()
-	if len(rows) != 2 || len(rows[0]) != 2 || rows[1][1] != 0.4 {
+	if len(rows) != 2 || len(rows[0]) != 2 || rows[1][1] != 0.4 || emb.GetOutputCount() != 1 {
 		t.Fatalf("embeddings mismatch: %v", rows)
+	}
+}
+
+func TestTorchrecResponseFuncSelectionPreservesParsing(t *testing.T) {
+	for _, name := range []string{"torchrecEmbeddingResponseFunc", "torchrecMultiEmbeddingResponseFunc"} {
+		t.Run(name, func(t *testing.T) {
+			r := &EasRequest{serviceName: "test_model"}
+			r.SetResponseFunc(name)
+			for _, outputs := range []int{1, 2} {
+				resp := &easyrec.TorchRecPBResponse{MapOutputs: map[string]*easyrec.ArrayProto{
+					"user_emb": guardTestTensor([]int64{1, 2}, []float32{0.1, 0.2}),
+				}}
+				if outputs == 2 {
+					resp.MapOutputs["aux"] = guardTestTensor([]int64{1, 2}, []float32{0.1, 0.2})
+				}
+				for i := 0; i < 10; i++ {
+					ret, err := r.GetResponseFunc()(resp)
+					if err != nil || len(ret) != 1 {
+						t.Fatalf("response registration changed parsing: ret=%v err=%v", ret, err)
+					}
+					emb := ret[0].(*TorchrecEmbeddingResponse)
+					if emb.GetOutputCount() != outputs {
+						t.Fatalf("want %d outputs, got %d", outputs, emb.GetOutputCount())
+					}
+					if name == "torchrecEmbeddingResponseFunc" {
+						if !reflect.DeepEqual(emb.GetEmbedding(), []float32{0.1, 0.2}) {
+							t.Fatalf("single vector changed: %v", emb.GetEmbedding())
+						}
+					} else if !reflect.DeepEqual(emb.GetEmbeddings(), [][]float32{{0.1, 0.2}}) {
+						t.Fatalf("multi vector changed: %v", emb.GetEmbeddings())
+					}
+				}
+			}
+			if _, err := r.GetResponseFunc()("invalid"); err == nil {
+				t.Fatal("response registration swallowed the parser error")
+			}
+		})
 	}
 }
