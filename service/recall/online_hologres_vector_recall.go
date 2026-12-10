@@ -127,10 +127,39 @@ func (r *OnlineHologresVectorRecall) GetCandidateItems(user *module.User, contex
 			if result, ok := algoRet.([]response.AlgoResponse); ok && len(result) > 0 {
 				if userEmbResponse, ok := result[0].(*eas.EasyrecUserEmbResponse); ok {
 					userEmbedding = userEmbResponse.GetUserEmb()
+				} else if embResponse, ok := result[0].(*eas.TorchrecEmbeddingResponse); ok {
+					if count := embResponse.GetOutputCount(); count > 1 {
+						err = fmt.Errorf("multiple TorchRec outputs, count=%d", count)
+					} else {
+						embeddings := embResponse.GetEmbeddings()
+						if embedding := embResponse.GetEmbedding(); len(embedding) > 0 {
+							embeddings = [][]float32{embedding}
+						}
+						vectors := make([]string, 0, len(embeddings))
+						for _, embedding := range embeddings {
+							if len(embedding) == 0 {
+								continue
+							}
+							values := make([]string, 0, len(embedding))
+							for _, value := range embedding {
+								values = append(values, strconv.FormatFloat(float64(value), 'f', -1, 32))
+							}
+							vectors = append(vectors, strings.Join(values, ","))
+						}
+						userEmbedding = strings.Join(vectors, "|")
+					}
+				} else {
+					err = fmt.Errorf("unexpected response type, got %T", result[0])
 				}
 			}
 			//user.AddProperty(r.modelName+"_embedding", userEmbedding)
-			r.userVectorCache.Put(userEmbKey, userEmbedding)
+			if err != nil {
+				context.LogError(fmt.Sprintf("requestId=%s\tmodule=OnlineHologresVectorRecall\tname=%s\talgo=%s\terror=%v", context.RecommendId, r.modelName, r.recallAlgo, err))
+			} else if userEmbedding == "" {
+				context.LogWarning(fmt.Sprintf("requestId=%s\tmodule=OnlineHologresVectorRecall\tname=%s\talgo=%s\terror=empty user embedding", context.RecommendId, r.modelName, r.recallAlgo))
+			} else {
+				r.userVectorCache.Put(userEmbKey, userEmbedding)
+			}
 		}
 	}
 

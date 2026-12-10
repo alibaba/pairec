@@ -665,6 +665,7 @@ type TorchrecEmbeddingResponse struct {
 	multiEmbeddings [][]float32
 	embeddings      []float32
 	dimSize         int
+	outputCount     int
 	passThroughData map[string]string
 }
 
@@ -689,6 +690,9 @@ func (r *TorchrecEmbeddingResponse) GetEmbedding() []float32 {
 func (r *TorchrecEmbeddingResponse) GetEmbeddingSize() int {
 	return r.dimSize
 }
+
+// Preserve the original tensor count so consumers can reject ambiguous outputs.
+func (r *TorchrecEmbeddingResponse) GetOutputCount() int { return r.outputCount }
 
 // GetPassThroughData returns the pass-through map carried from EAS PBResponse,
 // e.g. model_version configured by the model service side.
@@ -719,6 +723,7 @@ func torchrecEmbeddingResponseFunc(data interface{}) (ret []response.AlgoRespons
 	ret = append(ret, &TorchrecEmbeddingResponse{
 		embeddings:      embeddings,
 		dimSize:         dimSize,
+		outputCount:     len(outputs),
 		passThroughData: resp.GetPassThroughData(),
 	})
 
@@ -730,7 +735,8 @@ func torchrecMultiEmbeddingResponseFunc(data interface{}) ([]response.AlgoRespon
 	if !ok || resp == nil {
 		return nil, fmt.Errorf("multi-embedding response is not TorchRecPBResponse")
 	}
-	for output, tensor := range resp.GetMapOutputs() {
+	outputs := resp.GetMapOutputs()
+	for output, tensor := range outputs {
 		if tensor == nil || tensor.ArrayShape == nil {
 			return nil, fmt.Errorf("multi-embedding output %q is missing its tensor or shape", output)
 		}
@@ -756,7 +762,7 @@ func torchrecMultiEmbeddingResponseFunc(data interface{}) ([]response.AlgoRespon
 			}
 			multiEmbeddings[i] = row
 		}
-		return []response.AlgoResponse{&TorchrecEmbeddingResponse{multiEmbeddings: multiEmbeddings, dimSize: int(d), passThroughData: resp.GetPassThroughData()}}, nil
+		return []response.AlgoResponse{&TorchrecEmbeddingResponse{multiEmbeddings: multiEmbeddings, dimSize: int(d), outputCount: len(outputs), passThroughData: resp.GetPassThroughData()}}, nil
 	}
 	return nil, fmt.Errorf("multi-embedding response has no output")
 }
