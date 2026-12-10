@@ -226,9 +226,19 @@ func TestFeatureStoreSameIDDifferentGeneratedKeys(t *testing.T) {
 	}
 }
 
-type candidateHBaseService struct{ hbase.THBaseService }
+type candidateHBaseService struct {
+	hbase.THBaseService
+	calls atomic.Int32
+	onGet func([]*hbase.TGet) error
+}
 
-func (*candidateHBaseService) GetMultiple(_ stdcontext.Context, _ []byte, gets []*hbase.TGet) ([]*hbase.TResult_, error) {
+func (s *candidateHBaseService) GetMultiple(_ stdcontext.Context, _ []byte, gets []*hbase.TGet) ([]*hbase.TResult_, error) {
+	s.calls.Add(1)
+	if s.onGet != nil {
+		if err := s.onGet(gets); err != nil {
+			return nil, err
+		}
+	}
 	rows := make([]*hbase.TResult_, 0, len(gets))
 	for _, get := range gets {
 		row := &hbase.TResult_{Row: get.Row}
@@ -268,6 +278,63 @@ func TestHBaseReadThroughDoesNotWriteBuiltins(t *testing.T) {
 		if got := dao.Filter(NewUser("u1"), []*Item{item}, context.NewRecommendContext()); len(got) != 0 {
 			t.Fatal("HBase filter read stale score")
 		}
+	}
+}
+
+func TestHBaseCandidateIsolation(t *testing.T) {
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reverse=%v", reverse), func(t *testing.T) {
+			svc := &candidateHBaseService{
+				onGet: func(gets []*hbase.TGet) error {
+					if len(gets) != 1 || string(gets[0].Row) != "with_columns" {
+						return fmt.Errorf("expected single deduplicated row key, got %d", len(gets))
+					}
+					return nil
+				},
+			}
+			factory := thrift.NewTBinaryProtocolFactoryDefault()
+			server := httptest.NewServer(http.HandlerFunc(thrift.NewThriftHandlerFunc(hbase.NewTHBaseServiceProcessor(svc), factory, factory)))
+			defer server.Close()
+			name := fmt.Sprintf("isolation_%v_%s", reverse, server.URL)
+			hbase_thrift.Load(&recconf.RecommendConfig{HBaseThriftConfs: map[string]recconf.HBaseThriftConfig{name: {Host: server.URL}}})
+			dao := &ItemStateFilterHBaseThriftDao{hBaseName: name, table: "state", filterParam: candidateFilter()}
+
+			items, high := candidatePair("with_columns", reverse)
+			low := items[1]
+			if reverse {
+				low = items[0]
+			}
+			got := dao.Filter(NewUser("u1"), items, context.NewRecommendContext())
+			if len(got) != 1 || got[0] != high || svc.calls.Load() != 1 {
+				t.Fatalf("HBase mixed candidates: got=%v calls=%d", got, svc.calls.Load())
+			}
+			if high.StringProperty("state") != "1" {
+				t.Fatalf("high candidate missing HBase property: %v", high.GetProperties())
+			}
+			if _, exists := low.GetProperties()["state"]; exists {
+				t.Fatalf("filtered candidate should not receive HBase properties: %v", low.GetProperties())
+			}
+		})
+	}
+}
+
+func TestHBaseCandidateFailOpen(t *testing.T) {
+	svc := &candidateHBaseService{
+		onGet: func([]*hbase.TGet) error {
+			return fmt.Errorf("hbase backend error")
+		},
+	}
+	factory := thrift.NewTBinaryProtocolFactoryDefault()
+	server := httptest.NewServer(http.HandlerFunc(thrift.NewThriftHandlerFunc(hbase.NewTHBaseServiceProcessor(svc), factory, factory)))
+	defer server.Close()
+	name := "failopen_" + server.URL
+	hbase_thrift.Load(&recconf.RecommendConfig{HBaseThriftConfs: map[string]recconf.HBaseThriftConfig{name: {Host: server.URL}}})
+	dao := &ItemStateFilterHBaseThriftDao{hBaseName: name, table: "state", filterParam: candidateFilter()}
+
+	items, _ := candidatePair("with_columns", false)
+	got := dao.Filter(NewUser("u1"), items, context.NewRecommendContext())
+	if len(got) != 2 {
+		t.Fatalf("expected fail-open to keep all candidates, got %d", len(got))
 	}
 }
 
