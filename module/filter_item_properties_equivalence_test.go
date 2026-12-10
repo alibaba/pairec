@@ -90,6 +90,9 @@ func TestItemExpressionCompatibility(t *testing.T) {
 			`get(item, user.key) > 0.5`,
 			`$env.item.score > 0.5`,
 			`item?.score > 0.5`,
+			`item?.missing.value == nil`,
+			`properties?.missing.value == nil`,
+			`item?.score > 0.5 || item?.missing.value == nil`,
 			`item.score == nil`,
 			`item.score + 1 > 0`,
 			`item.ctr_score > 0.5`,
@@ -97,7 +100,7 @@ func TestItemExpressionCompatibility(t *testing.T) {
 			`true || item.score > 0.5`,
 			`item.score >`,
 		} {
-			for _, props := range []map[string]any{nil, {"state": 1}, {"score": nil}, {"score": 0.1}, {"score": "bad"}, {"score": 0.8, "item_id": "other", "recall_name": ""}} {
+			for _, props := range []map[string]any{nil, {}, {"state": 1}, {"score": nil}, {"score": 0.1}, {"score": "bad"}, {"score": 0.8, "item_id": "other", "recall_name": ""}} {
 				p := NewFilterParamWithConfig([]recconf.FilterParamConfig{{Operator: "expression", Domain: domain, Value: expression}})
 				user := map[string]any{"score": 0.2, "key": "score"}
 				item := NewItem("i1")
@@ -189,6 +192,7 @@ func TestItemExpressionPlanSelection(t *testing.T) {
 		{`item.recall_name == "r1"`, true, false},
 		{`"recall_name" in item`, true, false},
 		{`item.ctr_score > 0.5`, false, false},
+		{`item?.missing.value == nil`, false, false},
 		{`user.credit_score > 0.5`, false, false},
 		{`item[user.key] > 0.5`, false, true},
 		{`item["sco" + "re"] == 0.8`, false, true},

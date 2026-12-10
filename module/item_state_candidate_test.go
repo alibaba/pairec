@@ -268,6 +268,58 @@ func TestFeatureStoreCandidateBatches(t *testing.T) {
 	}
 }
 
+func TestFeatureStoreSparseCacheMissBatches(t *testing.T) {
+	var calls, queried atomic.Int32
+	view := &candidateFeatureView{read: func(keys []interface{}) ([]map[string]any, error) {
+		calls.Add(1)
+		queried.Add(int32(len(keys)))
+		rows := make([]map[string]any, 0, len(keys))
+		for _, key := range keys {
+			rows = append(rows, map[string]any{"item_id": key, "state": 1})
+		}
+		return rows, nil
+	}}
+	itmCache := cache.New(cache.WithMaximumSize(requestCount * 5))
+	dao := &ItemStateFilterFeatureStoreDao{
+		fsClient:    candidateFSClient(view),
+		table:       "view",
+		filterParam: candidateFilter(),
+		itmCache:    itmCache,
+	}
+	missIndices := map[int]bool{
+		0:                true,
+		requestCount:     true,
+		requestCount * 2: true,
+		requestCount * 3: true,
+	}
+	var items, want []*Item
+	for i := 0; i < requestCount*3+5; i++ {
+		id := fmt.Sprintf("item_%d", i)
+		if !missIndices[i] {
+			itmCache.Put(id, map[string]any{"item_id": id, "state": 1})
+			item := NewItem(id)
+			item.Score, item.RetrieveId = 0.8, "r1"
+			items, want = append(items, item), append(want, item)
+			continue
+		}
+		// Include duplicate candidates for each sparse miss key to verify dedup batching.
+		pair, high := candidatePair(id, i%2 == 0)
+		items, want = append(items, pair...), append(want, high)
+	}
+	got := dao.Filter(NewUser("u1"), items, context.NewRecommendContext())
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("candidates=%d want=%d", len(got), len(want))
+	}
+	if calls.Load() != 1 || queried.Load() != int32(len(missIndices)) {
+		t.Fatalf("calls=%d queried=%d want calls=1 queried=%d", calls.Load(), queried.Load(), len(missIndices))
+	}
+	// Second pass should hit cache for all candidates and issue zero RPCs.
+	got = dao.Filter(NewUser("u1"), items, context.NewRecommendContext())
+	if !reflect.DeepEqual(got, want) || calls.Load() != 1 {
+		t.Fatalf("second pass candidates=%d calls=%d", len(got), calls.Load())
+	}
+}
+
 func TestFeatureStoreSameIDDifferentGeneratedKeys(t *testing.T) {
 	items, high := candidatePair("same", false)
 	program, err := expr.Compile(`item.recall_name`)

@@ -1805,6 +1805,11 @@ func (p *ExpressionFilterOp) DomainEvaluateWithItem(properties, userProperties, 
 		if p.OpDomain() == ITEM {
 			properties = itemProperties
 		}
+	} else if item != nil && itemProperties == nil {
+		itemProperties = emptyItemProps
+		if p.OpDomain() == ITEM {
+			properties = itemProperties
+		}
 	}
 	allProperties := map[string]any{
 		"properties": properties,

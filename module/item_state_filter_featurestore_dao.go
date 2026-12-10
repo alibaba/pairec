@@ -83,11 +83,16 @@ func (d *ItemStateFilterFeatureStoreDao) ItemStateCache() cache.Cache {
 }
 
 func (d *ItemStateFilterFeatureStoreDao) Filter(user *User, items []*Item, ctx *context.RecommendContext) (ret []*Item) {
+	if len(items) == 0 {
+		return
+	}
 	fields := make(map[*Item]bool, len(items))
-	cpuCount := utils.MaxInt(int(math.Ceil(float64(len(items))/float64(requestCount))), 1)
-	requestCh := make(chan []interface{}, cpuCount)
-	batches := make(map[int][]interface{}, cpuCount)
-	itemMap := make(map[string][]*Item, len(items))
+	var itemMap map[string][]*Item
+	var missKeys []interface{}
+	if d.itmCache == nil {
+		itemMap = make(map[string][]*Item, len(items))
+		missKeys = make([]interface{}, 0, len(items))
+	}
 	userFeatures := user.MakeUserFeatures2()
 	itemKeys := generateItemKeysByCandidate(userFeatures, items, d.generateUserProgram)
 	restoreItemID := false
@@ -98,7 +103,7 @@ func (d *ItemStateFilterFeatureStoreDao) Filter(user *User, items []*Item, ctx *
 			}
 		}
 	}
-	for i, item := range items {
+	for _, item := range items {
 		itemId := string(item.Id)
 		if key, ok := itemKeys[item]; ok {
 			itemId = key
@@ -119,86 +124,97 @@ func (d *ItemStateFilterFeatureStoreDao) Filter(user *User, items []*Item, ctx *
 				continue
 			}
 		}
+		if itemMap == nil {
+			itemMap = make(map[string][]*Item)
+		}
 		if len(itemMap[itemId]) == 0 {
-			batches[(i/requestCount)%cpuCount] = append(batches[(i/requestCount)%cpuCount], itemId)
+			missKeys = append(missKeys, itemId)
 		}
 		itemMap[itemId] = append(itemMap[itemId], item)
 	}
-	defer close(requestCh)
-	for _, idlist := range batches {
-		requestCh <- idlist
-	}
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	mergeFunc := func(results map[*Item]bool) {
-		mu.Lock()
-		defer mu.Unlock()
-		for item, result := range results {
-			fields[item] = result
+	if len(missKeys) > 0 {
+		cpuCount := utils.MaxInt(int(math.Ceil(float64(len(missKeys))/float64(requestCount))), 1)
+		requestCh := make(chan []interface{}, cpuCount)
+		defer close(requestCh)
+		for start := 0; start < len(missKeys); start += requestCount {
+			end := start + requestCount
+			if end > len(missKeys) {
+				end = len(missKeys)
+			}
+			requestCh <- missKeys[start:end:end]
 		}
-	}
-	for i := 0; i < cpuCount; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case idlist := <-requestCh:
-				fieldMap := make(map[*Item]bool)
-				found := make(map[string]bool, len(idlist))
-				featureView := d.fsClient.GetProject().GetFeatureView(d.table)
-				if featureView == nil {
-					log.Error(fmt.Sprintf("module=ItemStateFilterFeatureStoreDao\terror=featureView not found, table:%s", d.table))
-					return
-				}
-				features, err := featureView.GetOnlineFeatures(idlist, d.selectFields, map[string]string{})
-				if err != nil {
-					// if error , not filter item
-					log.Error(fmt.Sprintf("module=ItemStateFilterFeatureStoreDao\terror=%v", err))
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		mergeFunc := func(results map[*Item]bool) {
+			mu.Lock()
+			defer mu.Unlock()
+			for item, result := range results {
+				fields[item] = result
+			}
+		}
+		for i := 0; i < cpuCount; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				select {
+				case idlist := <-requestCh:
+					fieldMap := make(map[*Item]bool)
+					found := make(map[string]bool, len(idlist))
+					featureView := d.fsClient.GetProject().GetFeatureView(d.table)
+					if featureView == nil {
+						log.Error(fmt.Sprintf("module=ItemStateFilterFeatureStoreDao\terror=featureView not found, table:%s", d.table))
+						return
+					}
+					features, err := featureView.GetOnlineFeatures(idlist, d.selectFields, map[string]string{})
+					if err != nil {
+						// if error , not filter item
+						log.Error(fmt.Sprintf("module=ItemStateFilterFeatureStoreDao\terror=%v", err))
+						for _, id := range idlist {
+							for _, item := range itemMap[id.(string)] {
+								fieldMap[item] = true
+							}
+						}
+						mergeFunc(fieldMap)
+						return
+					}
+					featureEntity := d.fsClient.GetProject().GetFeatureEntity(featureView.GetFeatureEntityName())
+					if featureEntity == nil {
+						log.Error(fmt.Sprintf("module=ItemStateFilterFeatureStoreDao\terror=featureEntity not found, name:%s", featureView.GetFeatureEntityName()))
+						return
+					}
+					for _, properties := range features {
+						key := utils.ToString(properties[featureEntity.FeatureEntityJoinid], "")
+						if key == "" || len(itemMap[key]) == 0 {
+							continue
+						}
+						found[key] = true
+						if d.itmCache != nil {
+							d.itmCache.Put(key, properties)
+						}
+						for _, item := range itemMap[key] {
+							fieldMap[item] = d.evaluateCandidate(user, item, properties, userFeatures, ctx, restoreItemID)
+						}
+					}
+					// negative cache support: cache items not found in featurestore
 					for _, id := range idlist {
-						for _, item := range itemMap[id.(string)] {
-							fieldMap[item] = true
+						key := id.(string)
+						if found[key] {
+							continue
+						}
+						if d.itmCache != nil {
+							d.itmCache.Put(key, negativeCacheEntry{values: d.defaultFieldValues})
+						}
+						for _, item := range itemMap[key] {
+							fieldMap[item] = d.evaluateCandidate(user, item, d.defaultFieldValues, userFeatures, ctx, false)
 						}
 					}
 					mergeFunc(fieldMap)
-					return
+				default:
 				}
-				featureEntity := d.fsClient.GetProject().GetFeatureEntity(featureView.GetFeatureEntityName())
-				if featureEntity == nil {
-					log.Error(fmt.Sprintf("module=ItemStateFilterFeatureStoreDao\terror=featureEntity not found, name:%s", featureView.GetFeatureEntityName()))
-					return
-				}
-				for _, properties := range features {
-					key := utils.ToString(properties[featureEntity.FeatureEntityJoinid], "")
-					if key == "" || len(itemMap[key]) == 0 {
-						continue
-					}
-					found[key] = true
-					if d.itmCache != nil {
-						d.itmCache.Put(key, properties)
-					}
-					for _, item := range itemMap[key] {
-						fieldMap[item] = d.evaluateCandidate(user, item, properties, userFeatures, ctx, restoreItemID)
-					}
-				}
-				// negative cache support: cache items not found in featurestore
-				for _, id := range idlist {
-					key := id.(string)
-					if found[key] {
-						continue
-					}
-					if d.itmCache != nil {
-						d.itmCache.Put(key, negativeCacheEntry{values: d.defaultFieldValues})
-					}
-					for _, item := range itemMap[key] {
-						fieldMap[item] = d.evaluateCandidate(user, item, d.defaultFieldValues, userFeatures, ctx, false)
-					}
-				}
-				mergeFunc(fieldMap)
-			default:
-			}
-		}()
+			}()
+		}
+		wg.Wait()
 	}
-	wg.Wait()
 	for _, item := range items {
 		if fields[item] {
 			ret = append(ret, item)

@@ -7,6 +7,10 @@ import (
 	"github.com/expr-lang/expr/ast"
 )
 
+// Read-only empty map used on expression fast paths when item is non-nil and
+// itemProperties is nil, matching materialized non-nil map semantics without allocating.
+var emptyItemProps = map[string]any{}
+
 type filterByDomainWithItemOp interface {
 	DomainEvaluateWithItem(map[string]any, map[string]any, map[string]any, *Item) (bool, error)
 }
