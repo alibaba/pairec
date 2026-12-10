@@ -39,7 +39,7 @@ func (d *ItemStateFilterLocalDao) Filter(user *User, items []*Item, ctx *context
 			ret = append(ret, item)
 			continue
 		}
-		result, err := d.filterParam.EvaluateByDomainWithItemInPlace(userFeatures, item.GetProperties(), item)
+		result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, item.GetProperties(), item)
 		if err != nil {
 			log.Error(fmt.Sprintf("requestId=%s\tmodule=ItemStateFilterLocalDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
 		} else if result {

@@ -3,7 +3,6 @@ package module
 import (
 	"errors"
 	"fmt"
-	"maps"
 	"math"
 	"strings"
 
@@ -12,6 +11,7 @@ import (
 	"github.com/alibaba/pairec/v2/utils"
 
 	"github.com/expr-lang/expr"
+	"github.com/expr-lang/expr/ast"
 	"github.com/expr-lang/expr/vm"
 )
 
@@ -82,8 +82,12 @@ func (p *EqualFilterOp) Evaluate(properties map[string]interface{}) (bool, error
 	}
 }
 func (p *EqualFilterOp) DomainEvaluate(properties map[string]interface{}, userProperties map[string]interface{}, itemProperties map[string]interface{}) (bool, error) {
+	return p.DomainEvaluateWithItem(properties, userProperties, itemProperties, nil)
+}
 
-	left, ok := properties[p.Name]
+func (p *EqualFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
+
+	left, ok := lookupFilterProp(properties, item, p.OpDomain(), p.Name)
 	if !ok {
 		return false, nil
 	}
@@ -104,7 +108,7 @@ func (p *EqualFilterOp) DomainEvaluate(properties map[string]interface{}, userPr
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -130,7 +134,7 @@ func (p *EqualFilterOp) DomainEvaluate(properties map[string]interface{}, userPr
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -155,7 +159,7 @@ func (p *EqualFilterOp) DomainEvaluate(properties map[string]interface{}, userPr
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -229,7 +233,11 @@ func (p *NotEqualFilterOp) Evaluate(properties map[string]interface{}) (bool, er
 	}
 }
 func (p *NotEqualFilterOp) DomainEvaluate(properties map[string]interface{}, userProperties map[string]interface{}, itemProperties map[string]interface{}) (bool, error) {
-	left, ok := properties[p.Name]
+	return p.DomainEvaluateWithItem(properties, userProperties, itemProperties, nil)
+}
+
+func (p *NotEqualFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
+	left, ok := lookupFilterProp(properties, item, p.OpDomain(), p.Name)
 	if !ok {
 		return true, nil
 	}
@@ -250,7 +258,7 @@ func (p *NotEqualFilterOp) DomainEvaluate(properties map[string]interface{}, use
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return true, nil
 			}
@@ -275,7 +283,7 @@ func (p *NotEqualFilterOp) DomainEvaluate(properties map[string]interface{}, use
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return true, nil
 			}
@@ -299,7 +307,7 @@ func (p *NotEqualFilterOp) DomainEvaluate(properties map[string]interface{}, use
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return true, nil
 			}
@@ -354,7 +362,11 @@ func NewInFilterOp(config recconf.FilterParamConfig) *InFilterOp {
 	return op
 }
 func (p *InFilterOp) DomainEvaluate(properties map[string]interface{}, userProperties map[string]interface{}, itemProperties map[string]interface{}) (bool, error) {
-	left, ok := properties[p.Name]
+	return p.DomainEvaluateWithItem(properties, userProperties, itemProperties, nil)
+}
+
+func (p *InFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
+	left, ok := lookupFilterProp(properties, item, p.OpDomain(), p.Name)
 	if !ok {
 		return false, nil
 	}
@@ -376,7 +388,7 @@ func (p *InFilterOp) DomainEvaluate(properties map[string]interface{}, userPrope
 
 			} else if strings.HasPrefix(p.value, "item.") {
 				val := p.value[5:]
-				right1, ok := itemProperties[val]
+				right1, ok := lookupItemProp(itemProperties, item, val)
 				if !ok {
 					return true, nil
 				}
@@ -404,7 +416,7 @@ func (p *InFilterOp) DomainEvaluate(properties map[string]interface{}, userPrope
 
 			} else if strings.HasPrefix(p.value, "item.") {
 				val := p.value[5:]
-				right1, ok := itemProperties[val]
+				right1, ok := lookupItemProp(itemProperties, item, val)
 				if !ok {
 					return true, nil
 				}
@@ -453,9 +465,6 @@ func (p *InFilterOp) OpDomain() string {
 
 type FilterParam struct {
 	operators []FilterOp
-	// noItemBuiltins is set when the config provably never reads the
-	// score/item_id/recall_name builtins, skipping clone and injection.
-	noItemBuiltins bool
 }
 
 func NewFilterParamWithConfig(configs []recconf.FilterParamConfig) *FilterParam {
@@ -495,30 +504,7 @@ func NewFilterParamWithConfig(configs []recconf.FilterParamConfig) *FilterParam 
 		}
 	}
 
-	p.noItemBuiltins = !configsReferenceItemBuiltins(configs)
-
 	return &p
-}
-
-// configsReferenceItemBuiltins conservatively reports whether any condition
-// may read the score/item_id/recall_name builtins, covering operator names,
-// expression text and domain-qualified values (e.g. "item.score"). False
-// positives only disable the fast path, never change evaluation semantics.
-func configsReferenceItemBuiltins(configs []recconf.FilterParamConfig) bool {
-	for _, config := range configs {
-		switch config.Name {
-		case "score", "item_id", "recall_name":
-			return true
-		}
-		value := utils.ToString(config.Value, "")
-		if strings.Contains(value, "score") || strings.Contains(value, "item_id") || strings.Contains(value, "recall_name") {
-			return true
-		}
-		if configsReferenceItemBuiltins(config.Configs) {
-			return true
-		}
-	}
-	return false
 }
 
 func (p *FilterParam) Evaluate(properties map[string]interface{}) (bool, error) {
@@ -531,76 +517,19 @@ func (p *FilterParam) Evaluate(properties map[string]interface{}) (bool, error) 
 	return true, nil
 }
 
-// EvaluateByDomainWithItem injects item builtins (score, item_id, recall_name)
-// into a cloned property map so shared cached maps stay untouched; existing
-// keys take precedence over builtins.
+// EvaluateByDomainWithItem reads missing builtins from item without changing properties.
 func (p *FilterParam) EvaluateByDomainWithItem(userProperties, itemProperties map[string]interface{}, item *Item) (bool, error) {
-	return p.evaluateWithItem(userProperties, itemProperties, item, false)
-}
-
-// EvaluateByDomainWithItemInPlace is EvaluateByDomainWithItem for caller-owned
-// private maps (fresh clones or per-row maps): builtins are injected directly
-// without a second copy. Never pass shared cache or config maps.
-func (p *FilterParam) EvaluateByDomainWithItemInPlace(userProperties, itemProperties map[string]interface{}, item *Item) (bool, error) {
-	return p.evaluateWithItem(userProperties, itemProperties, item, true)
-}
-
-func (p *FilterParam) evaluateWithItem(userProperties, itemProperties map[string]interface{}, item *Item, owned bool) (bool, error) {
-	if item != nil && !p.noItemBuiltins {
-		if !owned {
-			itemProperties = maps.Clone(itemProperties)
-		}
-		if itemProperties == nil {
-			itemProperties = make(map[string]interface{}, 3)
-		}
-		if _, ok := itemProperties["score"]; !ok {
-			itemProperties["score"] = item.Score
-		}
-		if _, ok := itemProperties["item_id"]; !ok {
-			itemProperties["item_id"] = string(item.Id)
-		}
-		if item.RetrieveId != "" {
-			if _, ok := itemProperties["recall_name"]; !ok {
-				itemProperties["recall_name"] = item.RetrieveId
-			}
-		}
-	}
-	return p.EvaluateByDomain(userProperties, itemProperties)
-}
-
-func (p *FilterParam) EvaluateByDomain(userProperties, itemProperties map[string]interface{}) (bool, error) {
 	for _, op := range p.operators {
-		if domainFilterOp, ok := op.(FilterByDomainOp); ok {
-			if domainFilterOp.OpDomain() == ITEM {
-				ret, err := domainFilterOp.DomainEvaluate(itemProperties, userProperties, itemProperties)
-				if !ret || err != nil {
-					return false, err
-				}
-			} else if domainFilterOp.OpDomain() == USER {
-				ret, err := domainFilterOp.DomainEvaluate(userProperties, userProperties, itemProperties)
-				if !ret || err != nil {
-					return false, err
-				}
-			}
-
-		} else {
-			if op.OpDomain() == ITEM {
-				ret, err := op.Evaluate(itemProperties)
-				if ret == false || err != nil {
-					return false, err
-				}
-			} else if op.OpDomain() == USER {
-				ret, err := op.Evaluate(userProperties)
-				if ret == false || err != nil {
-					return false, err
-				}
-			} else {
-				return false, fmt.Errorf("not support this domain:%s", op.OpDomain())
-			}
-
+		ret, err := evaluateFilterOp(op, userProperties, itemProperties, item)
+		if !ret || err != nil {
+			return false, err
 		}
 	}
 	return true, nil
+}
+
+func (p *FilterParam) EvaluateByDomain(userProperties, itemProperties map[string]interface{}) (bool, error) {
+	return p.EvaluateByDomainWithItem(userProperties, itemProperties, nil)
 }
 
 type GreaterFilterOp struct {
@@ -658,7 +587,11 @@ func (p *GreaterFilterOp) Evaluate(properties map[string]interface{}) (bool, err
 	}
 }
 func (p *GreaterFilterOp) DomainEvaluate(properties map[string]interface{}, userProperties map[string]interface{}, itemProperties map[string]interface{}) (bool, error) {
-	left, ok := properties[p.Name]
+	return p.DomainEvaluateWithItem(properties, userProperties, itemProperties, nil)
+}
+
+func (p *GreaterFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
+	left, ok := lookupFilterProp(properties, item, p.OpDomain(), p.Name)
 	if !ok {
 		return false, nil
 	}
@@ -679,7 +612,7 @@ func (p *GreaterFilterOp) DomainEvaluate(properties map[string]interface{}, user
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return true, nil
 			}
@@ -704,7 +637,7 @@ func (p *GreaterFilterOp) DomainEvaluate(properties map[string]interface{}, user
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -728,7 +661,7 @@ func (p *GreaterFilterOp) DomainEvaluate(properties map[string]interface{}, user
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -752,7 +685,7 @@ func (p *GreaterFilterOp) DomainEvaluate(properties map[string]interface{}, user
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -832,7 +765,11 @@ func (p *GreaterThanFilterOp) Evaluate(properties map[string]interface{}) (bool,
 	}
 }
 func (p *GreaterThanFilterOp) DomainEvaluate(properties map[string]interface{}, userProperties map[string]interface{}, itemProperties map[string]interface{}) (bool, error) {
-	left, ok := properties[p.Name]
+	return p.DomainEvaluateWithItem(properties, userProperties, itemProperties, nil)
+}
+
+func (p *GreaterThanFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
+	left, ok := lookupFilterProp(properties, item, p.OpDomain(), p.Name)
 	if !ok {
 		return false, nil
 	}
@@ -853,7 +790,7 @@ func (p *GreaterThanFilterOp) DomainEvaluate(properties map[string]interface{}, 
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return true, nil
 			}
@@ -878,7 +815,7 @@ func (p *GreaterThanFilterOp) DomainEvaluate(properties map[string]interface{}, 
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -902,7 +839,7 @@ func (p *GreaterThanFilterOp) DomainEvaluate(properties map[string]interface{}, 
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -926,7 +863,7 @@ func (p *GreaterThanFilterOp) DomainEvaluate(properties map[string]interface{}, 
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -1006,7 +943,11 @@ func (p *LessFilterOp) Evaluate(properties map[string]interface{}) (bool, error)
 	}
 }
 func (p *LessFilterOp) DomainEvaluate(properties map[string]interface{}, userProperties map[string]interface{}, itemProperties map[string]interface{}) (bool, error) {
-	left, ok := properties[p.Name]
+	return p.DomainEvaluateWithItem(properties, userProperties, itemProperties, nil)
+}
+
+func (p *LessFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
+	left, ok := lookupFilterProp(properties, item, p.OpDomain(), p.Name)
 	if !ok {
 		return false, nil
 	}
@@ -1027,7 +968,7 @@ func (p *LessFilterOp) DomainEvaluate(properties map[string]interface{}, userPro
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return true, nil
 			}
@@ -1052,7 +993,7 @@ func (p *LessFilterOp) DomainEvaluate(properties map[string]interface{}, userPro
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -1076,7 +1017,7 @@ func (p *LessFilterOp) DomainEvaluate(properties map[string]interface{}, userPro
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -1100,7 +1041,7 @@ func (p *LessFilterOp) DomainEvaluate(properties map[string]interface{}, userPro
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -1180,7 +1121,11 @@ func (p *LessThanFilterOp) Evaluate(properties map[string]interface{}) (bool, er
 	}
 }
 func (p *LessThanFilterOp) DomainEvaluate(properties map[string]interface{}, userProperties map[string]interface{}, itemProperties map[string]interface{}) (bool, error) {
-	left, ok := properties[p.Name]
+	return p.DomainEvaluateWithItem(properties, userProperties, itemProperties, nil)
+}
+
+func (p *LessThanFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
+	left, ok := lookupFilterProp(properties, item, p.OpDomain(), p.Name)
 	if !ok {
 		return false, nil
 	}
@@ -1201,7 +1146,7 @@ func (p *LessThanFilterOp) DomainEvaluate(properties map[string]interface{}, use
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return true, nil
 			}
@@ -1226,7 +1171,7 @@ func (p *LessThanFilterOp) DomainEvaluate(properties map[string]interface{}, use
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -1250,7 +1195,7 @@ func (p *LessThanFilterOp) DomainEvaluate(properties map[string]interface{}, use
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -1274,7 +1219,7 @@ func (p *LessThanFilterOp) DomainEvaluate(properties map[string]interface{}, use
 
 		} else if strings.HasPrefix(p.DomainValue, "item.") {
 			val := p.DomainValue[5:]
-			right1, ok := itemProperties[val]
+			right1, ok := lookupItemProp(itemProperties, item, val)
 			if !ok {
 				return false, nil
 			}
@@ -1329,7 +1274,11 @@ func (p *ContainsFilterOp) Evaluate(properties map[string]interface{}) (bool, er
 }
 
 func (p *ContainsFilterOp) DomainEvaluate(properties map[string]interface{}, userProperties map[string]interface{}, itemProperties map[string]interface{}) (bool, error) {
-	left1, ok := properties[p.Name]
+	return p.DomainEvaluateWithItem(properties, userProperties, itemProperties, nil)
+}
+
+func (p *ContainsFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
+	left1, ok := lookupFilterProp(properties, item, p.OpDomain(), p.Name)
 	if !ok {
 		return false, nil
 	}
@@ -1352,7 +1301,7 @@ func (p *ContainsFilterOp) DomainEvaluate(properties map[string]interface{}, use
 
 			} else if strings.HasPrefix(value, "item.") {
 				val := value[5:]
-				right1, ok = itemProperties[val]
+				right1, ok = lookupItemProp(itemProperties, item, val)
 				if !ok {
 					return false, nil
 				}
@@ -1387,7 +1336,7 @@ func (p *ContainsFilterOp) DomainEvaluate(properties map[string]interface{}, use
 
 			} else if strings.HasPrefix(value, "item.") {
 				val := value[5:]
-				right1, ok = itemProperties[val]
+				right1, ok = lookupItemProp(itemProperties, item, val)
 				if !ok {
 					return false, nil
 				}
@@ -1438,7 +1387,11 @@ func (p *NotContainsFilterOp) Evaluate(properties map[string]interface{}) (bool,
 }
 
 func (p *NotContainsFilterOp) DomainEvaluate(properties map[string]interface{}, userProperties map[string]interface{}, itemProperties map[string]interface{}) (bool, error) {
-	left1, ok := properties[p.Name]
+	return p.DomainEvaluateWithItem(properties, userProperties, itemProperties, nil)
+}
+
+func (p *NotContainsFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
+	left1, ok := lookupFilterProp(properties, item, p.OpDomain(), p.Name)
 	if !ok {
 		return false, nil
 	}
@@ -1460,7 +1413,7 @@ func (p *NotContainsFilterOp) DomainEvaluate(properties map[string]interface{}, 
 
 			} else if strings.HasPrefix(value, "item.") {
 				val := value[5:]
-				right1, ok = itemProperties[val]
+				right1, ok = lookupItemProp(itemProperties, item, val)
 				if !ok {
 					return false, nil
 				}
@@ -1491,7 +1444,7 @@ func (p *NotContainsFilterOp) DomainEvaluate(properties map[string]interface{}, 
 
 			} else if strings.HasPrefix(value, "item.") {
 				val := value[5:]
-				right1, ok = itemProperties[val]
+				right1, ok = lookupItemProp(itemProperties, item, val)
 				if !ok {
 					return false, nil
 				}
@@ -1553,7 +1506,11 @@ func (p *NotInFilterOp) Evaluate(properties map[string]interface{}) (bool, error
 }
 
 func (p *NotInFilterOp) DomainEvaluate(properties map[string]interface{}, userProperties map[string]interface{}, itemProperties map[string]interface{}) (bool, error) {
-	left1, ok := properties[p.Name]
+	return p.DomainEvaluateWithItem(properties, userProperties, itemProperties, nil)
+}
+
+func (p *NotInFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
+	left1, ok := lookupFilterProp(properties, item, p.OpDomain(), p.Name)
 	if !ok {
 		return false, nil
 	}
@@ -1574,7 +1531,7 @@ func (p *NotInFilterOp) DomainEvaluate(properties map[string]interface{}, userPr
 
 			} else if strings.HasPrefix(p.value, "item.") {
 				val := p.value[5:]
-				right1, ok := itemProperties[val]
+				right1, ok := lookupItemProp(itemProperties, item, val)
 				if !ok {
 					return true, nil
 				}
@@ -1607,7 +1564,7 @@ func (p *NotInFilterOp) DomainEvaluate(properties map[string]interface{}, userPr
 
 			} else if strings.HasPrefix(p.value, "item.") {
 				val := p.value[5:]
-				right1, ok := itemProperties[val]
+				right1, ok := lookupItemProp(itemProperties, item, val)
 				if !ok {
 					return true, nil
 				}
@@ -1659,6 +1616,11 @@ func (p *IsNullFilterOp) Evaluate(properties map[string]interface{}) (bool, erro
 	return false, nil
 }
 
+func (p *IsNullFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
+	_, ok := lookupFilterProp(properties, item, p.OpDomain(), p.Name)
+	return !ok, nil
+}
+
 func (p *IsNullFilterOp) OpDomain() string {
 	return p.Domain
 }
@@ -1690,6 +1652,11 @@ func (p *IsNotNullFilterOp) Evaluate(properties map[string]interface{}) (bool, e
 	}
 
 	return true, nil
+}
+
+func (p *IsNotNullFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
+	_, ok := lookupFilterProp(properties, item, p.OpDomain(), p.Name)
+	return ok, nil
 }
 
 func (p *IsNotNullFilterOp) OpDomain() string {
@@ -1741,82 +1708,28 @@ func (p *BoolFilterOp) Evaluate(properties map[string]interface{}) (bool, error)
 }
 
 func (p *BoolFilterOp) DomainEvaluate(properties map[string]interface{}, userProperties map[string]interface{}, itemProperties map[string]interface{}) (bool, error) {
+	return p.DomainEvaluateWithItem(properties, userProperties, itemProperties, nil)
+}
 
+func (p *BoolFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
 	if p.filterParam == nil {
 		return false, nil
 	}
 	for _, op := range p.filterParam.operators {
-		if domainFilterOp, ok := op.(FilterByDomainOp); ok {
-			if domainFilterOp.OpDomain() == ITEM {
-				ret, err := domainFilterOp.DomainEvaluate(itemProperties, userProperties, itemProperties)
-				if err != nil {
-					return false, err
-				}
-				if p.isOrCondition {
-					if ret {
-						return true, nil
-					}
-				} else {
-					if !ret {
-						return false, nil
-					}
-				}
-			} else if domainFilterOp.OpDomain() == USER {
-				ret, err := domainFilterOp.DomainEvaluate(userProperties, userProperties, itemProperties)
-				if err != nil {
-					return false, err
-				}
-				if p.isOrCondition {
-					if ret {
-						return true, nil
-					}
-				} else {
-					if !ret {
-						return false, nil
-					}
-				}
+		if domain := op.OpDomain(); domain != ITEM && domain != USER {
+			if _, ok := op.(FilterByDomainOp); ok {
+				continue
 			}
-
-		} else {
-			if op.OpDomain() == ITEM {
-				ret, err := op.Evaluate(itemProperties)
-				if err != nil {
-					return false, err
-				}
-				if p.isOrCondition {
-					if ret {
-						return true, nil
-					}
-				} else {
-					if !ret {
-						return false, nil
-					}
-				}
-			} else if op.OpDomain() == USER {
-				ret, err := op.Evaluate(userProperties)
-				if err != nil {
-					return false, err
-				}
-				if p.isOrCondition {
-					if ret {
-						return true, nil
-					}
-				} else {
-					if !ret {
-						return false, nil
-					}
-				}
-			} else {
-				return false, fmt.Errorf("not support this domain:%s", op.OpDomain())
-			}
-
+		}
+		ret, err := evaluateFilterOp(op, userProperties, itemProperties, item)
+		if err != nil {
+			return false, err
+		}
+		if ret == p.isOrCondition {
+			return ret, nil
 		}
 	}
-	if p.isOrCondition {
-		return false, nil
-	} else {
-		return true, nil
-	}
+	return !p.isOrCondition, nil
 }
 
 func (p *BoolFilterOp) OpDomain() string {
@@ -1826,7 +1739,9 @@ func (p *BoolFilterOp) OpDomain() string {
 type ExpressionFilterOp struct {
 	Domain string
 
-	filterProg *vm.Program
+	filterProg       *vm.Program
+	itemProg         *vm.Program
+	needsMaterialize bool
 }
 
 func NewExpressionFilterOp(config recconf.FilterParamConfig) *ExpressionFilterOp {
@@ -1840,6 +1755,22 @@ func NewExpressionFilterOp(config recconf.FilterParamConfig) *ExpressionFilterOp
 			log.Error(fmt.Sprintf("event=NewExpressionFilterOp\terr=%v", err))
 		} else {
 			op.filterProg = program
+			visitor := &itemPropVisitor{itemDomain: op.OpDomain() == ITEM}
+			node := program.Node()
+			ast.Walk(&node, visitor)
+			op.needsMaterialize = visitor.shadowed || visitor.identifiers != visitor.members
+			if visitor.builtins && !op.needsMaterialize {
+				visitor = &itemPropVisitor{itemDomain: op.OpDomain() == ITEM, patch: true}
+				options = append(options, expr.Env(map[string]any{
+					"properties": map[string]any{}, "user": map[string]any{}, "item": map[string]any{}, "__pairec_item": (*Item)(nil),
+				}), expr.Patch(visitor))
+				if patched, err := expr.Compile(value, options...); err != nil {
+					// Preserve evaluation through materialization if patching fails.
+					op.needsMaterialize = true
+				} else {
+					op.itemProg = patched
+				}
+			}
 		}
 	}
 
@@ -1862,17 +1793,31 @@ func (p *ExpressionFilterOp) Evaluate(properties map[string]interface{}) (bool, 
 }
 
 func (p *ExpressionFilterOp) DomainEvaluate(properties map[string]interface{}, userProperties map[string]interface{}, itemProperties map[string]interface{}) (bool, error) {
+	return p.DomainEvaluateWithItem(properties, userProperties, itemProperties, nil)
+}
+
+func (p *ExpressionFilterOp) DomainEvaluateWithItem(properties, userProperties, itemProperties map[string]any, item *Item) (bool, error) {
 	if p.filterProg == nil {
 		return false, errors.New("filter expression not compiled, may compile failed")
 	}
-
+	program := p.filterProg
+	if item != nil && p.needsMaterialize {
+		itemProperties = materializeItemProps(itemProperties, item)
+		if p.OpDomain() == ITEM {
+			properties = itemProperties
+		}
+	}
 	allProperties := map[string]any{
 		"properties": properties,
 		"user":       userProperties,
 		"item":       itemProperties,
 	}
+	if item != nil && p.itemProg != nil {
+		program = p.itemProg
+		allProperties["__pairec_item"] = item
+	}
 
-	if output, err := expr.Run(p.filterProg, allProperties); err != nil {
+	if output, err := expr.Run(program, allProperties); err != nil {
 		return false, err
 	} else {
 		if ret, ok := output.(bool); !ok {

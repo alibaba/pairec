@@ -2,7 +2,9 @@ package module
 
 import (
 	"fmt"
+	"maps"
 	"math"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -78,64 +80,52 @@ func (d *ItemStateFilterFeatureStoreDao) ItemStateCache() cache.Cache {
 }
 
 func (d *ItemStateFilterFeatureStoreDao) Filter(user *User, items []*Item, ctx *context.RecommendContext) (ret []*Item) {
-	fields := make(map[string]bool, len(items))
+	fields := make(map[*Item]bool, len(items))
 	cpuCount := utils.MaxInt(int(math.Ceil(float64(len(items))/float64(requestCount))), 1)
-
 	requestCh := make(chan []interface{}, cpuCount)
-	maps := make(map[int][]interface{}, cpuCount)
-	itemMap := make(map[string]*Item, len(items))
-	var itemIdGenMap map[string]string
-	index := 0
+	batches := make(map[int][]interface{}, cpuCount)
+	itemMap := make(map[string][]*Item, len(items))
 	userFeatures := user.MakeUserFeatures2()
+	itemKeys := generateItemKeysByCandidate(userFeatures, items, d.generateUserProgram)
+	restoreItemID := false
 	if d.generateUserProgram != nil {
-		if m, err := generateItemKeyData(userFeatures, items, d.generateUserProgram); err == nil {
-			itemIdGenMap = m
+		if view := d.fsClient.GetProject().GetFeatureView(d.table); view != nil {
+			if entity := d.fsClient.GetProject().GetFeatureEntity(view.GetFeatureEntityName()); entity != nil {
+				restoreItemID = entity.FeatureEntityJoinid == "item_id"
+			}
 		}
 	}
 	for i, item := range items {
-		itemId := getItemKeyData(itemIdGenMap, item)
+		itemId := string(item.Id)
+		if key, ok := itemKeys[item]; ok {
+			itemId = key
+		}
 		if d.itmCache != nil {
 			if attrs, ok := d.itmCache.GetIfPresent(itemId); ok {
 				properties := attrs.(map[string]any)
-				item.AddProperties(properties)
-				if d.transFunc != nil {
-					d.transFunc(user, item, ctx)
-					properties = item.GetProperties()
-				}
-				if d.filterParam != nil {
-					result, err := d.filterParam.evaluateWithItem(userFeatures, properties, item, d.transFunc != nil)
-					if err != nil {
-						log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterFeatureStoreDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
-					} else if result {
-						fields[itemId] = true
-					}
-				} else {
-					fields[itemId] = true
-				}
+				// Negative entries share the default map; preserve its explicit columns.
+				restore := restoreItemID && reflect.ValueOf(properties).UnsafePointer() != reflect.ValueOf(d.defaultFieldValues).UnsafePointer()
+				fields[item] = d.evaluateCandidate(user, item, properties, userFeatures, ctx, restore)
 				continue
 			}
 		}
-		itemMap[itemId] = item
-		maps[index%cpuCount] = append(maps[index%cpuCount], itemId)
-		if (i+1)%requestCount == 0 {
-			index++
+		if len(itemMap[itemId]) == 0 {
+			batches[(i/requestCount)%cpuCount] = append(batches[(i/requestCount)%cpuCount], itemId)
 		}
+		itemMap[itemId] = append(itemMap[itemId], item)
 	}
-
 	defer close(requestCh)
-	for _, idlist := range maps {
+	for _, idlist := range batches {
 		requestCh <- idlist
 	}
-
 	var wg sync.WaitGroup
 	var mu sync.Mutex
-
-	mergeFunc := func(maps map[string]bool) {
+	mergeFunc := func(results map[*Item]bool) {
 		mu.Lock()
-		for k, v := range maps {
-			fields[k] = v
+		defer mu.Unlock()
+		for item, result := range results {
+			fields[item] = result
 		}
-		mu.Unlock()
 	}
 	for i := 0; i < cpuCount; i++ {
 		wg.Add(1)
@@ -143,9 +133,8 @@ func (d *ItemStateFilterFeatureStoreDao) Filter(user *User, items []*Item, ctx *
 			defer wg.Done()
 			select {
 			case idlist := <-requestCh:
-				fieldMap := make(map[string]bool, len(idlist))
-				addPropertyMap := make(map[string]struct{}, len(idlist))
-
+				fieldMap := make(map[*Item]bool)
+				found := make(map[string]bool, len(idlist))
 				featureView := d.fsClient.GetProject().GetFeatureView(d.table)
 				if featureView == nil {
 					log.Error(fmt.Sprintf("module=ItemStateFilterFeatureStoreDao\terror=featureView not found, table:%s", d.table))
@@ -156,7 +145,9 @@ func (d *ItemStateFilterFeatureStoreDao) Filter(user *User, items []*Item, ctx *
 					// if error , not filter item
 					log.Error(fmt.Sprintf("module=ItemStateFilterFeatureStoreDao\terror=%v", err))
 					for _, id := range idlist {
-						fieldMap[id.(string)] = true
+						for _, item := range itemMap[id.(string)] {
+							fieldMap[item] = true
+						}
 					}
 					mergeFunc(fieldMap)
 					return
@@ -166,63 +157,30 @@ func (d *ItemStateFilterFeatureStoreDao) Filter(user *User, items []*Item, ctx *
 					log.Error(fmt.Sprintf("module=ItemStateFilterFeatureStoreDao\terror=featureEntity not found, name:%s", featureView.GetFeatureEntityName()))
 					return
 				}
-				for _, itemFeatures := range features {
-					itemId := utils.ToString(itemFeatures[featureEntity.FeatureEntityJoinid], "")
-					if itemId != "" {
-						if item, ok := itemMap[itemId]; ok {
-							if d.generateUserProgram != nil && featureEntity.FeatureEntityJoinid == "item_id" { // if featureEntity.FeatureEntityJoinid is item_id
-								itemFeatures[featureEntity.FeatureEntityJoinid] = string(item.Id)
-							}
-							item.AddProperties(itemFeatures)
-							addPropertyMap[itemId] = struct{}{}
-							if d.itmCache != nil {
-								d.itmCache.Put(itemId, itemFeatures)
-							}
-							if d.transFunc != nil {
-								d.transFunc(user, item, ctx)
-								itemFeatures = item.GetProperties()
-							}
-							if d.filterParam != nil {
-								result, err := d.filterParam.evaluateWithItem(userFeatures, itemFeatures, item, d.transFunc != nil)
-								if err != nil {
-									log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterFeatureStoreDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
-								} else if result {
-									fieldMap[itemId] = true
-								}
-							} else {
-								fieldMap[itemId] = true
-							}
-						}
+				for _, properties := range features {
+					key := utils.ToString(properties[featureEntity.FeatureEntityJoinid], "")
+					if key == "" || len(itemMap[key]) == 0 {
+						continue
+					}
+					found[key] = true
+					if d.itmCache != nil {
+						d.itmCache.Put(key, properties)
+					}
+					for _, item := range itemMap[key] {
+						fieldMap[item] = d.evaluateCandidate(user, item, properties, userFeatures, ctx, restoreItemID)
 					}
 				}
 				// negative cache support: cache items not found in featurestore
 				for _, id := range idlist {
-					itemId := id.(string)
-					if _, ok := addPropertyMap[itemId]; !ok {
-						if item, ok := itemMap[itemId]; ok {
-							if len(d.defaultFieldValues) > 0 {
-								item.AddProperties(d.defaultFieldValues)
-							}
-							if d.itmCache != nil {
-								d.itmCache.Put(itemId, d.defaultFieldValues)
-							}
-							properties := d.defaultFieldValues
-							if d.transFunc != nil {
-								d.transFunc(user, item, ctx)
-								properties = item.GetProperties()
-							}
-
-							if d.filterParam != nil {
-								result, err := d.filterParam.evaluateWithItem(userFeatures, properties, item, d.transFunc != nil)
-								if err != nil {
-									log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterFeatureStoreDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
-								} else if result {
-									fieldMap[itemId] = true
-								}
-							} else {
-								fieldMap[itemId] = true
-							}
-						}
+					key := id.(string)
+					if found[key] {
+						continue
+					}
+					if d.itmCache != nil {
+						d.itmCache.Put(key, d.defaultFieldValues)
+					}
+					for _, item := range itemMap[key] {
+						fieldMap[item] = d.evaluateCandidate(user, item, d.defaultFieldValues, userFeatures, ctx, false)
 					}
 				}
 				mergeFunc(fieldMap)
@@ -230,45 +188,71 @@ func (d *ItemStateFilterFeatureStoreDao) Filter(user *User, items []*Item, ctx *
 			}
 		}()
 	}
-
 	wg.Wait()
-
 	for _, item := range items {
-		itemId := getItemKeyData(itemIdGenMap, item)
-		if _, ok := fields[itemId]; ok {
+		if fields[item] {
 			ret = append(ret, item)
 		}
 	}
 	return
 }
 
-func generateItemKeyData(userFeatures map[string]any, items []*Item, p *vm.Program) (map[string]string, error) {
-	m := make(map[string]string, len(items))
-	if p != nil {
-		params := map[string]any{
-			"user": userFeatures,
-		}
-
-		for _, item := range items {
-			itemFeatures := item.GetProperties()
-			itemFeatures["recall_name"] = item.RetrieveId
-			itemFeatures["item_id"] = string(item.Id)
-			params["item"] = itemFeatures
-			if output, err := expr.Run(p, params); err != nil {
-				log.Error(fmt.Sprintf("module=ItemStateFilterDao\terror=generate item key data failed, params:%v, err:%v", params, err))
-			} else {
-				if str := utils.ToString(output, ""); str != "" {
-					m[string(item.Id)] = str
-				} else {
-					log.Error(fmt.Sprintf("module=ItemStateFilterDao\terror=output error(%v), output:%v ", err, output))
-				}
-
-			}
+func (d *ItemStateFilterFeatureStoreDao) evaluateCandidate(user *User, item *Item, properties, userFeatures map[string]any, ctx *context.RecommendContext, restoreItemID bool) bool {
+	if restoreItemID {
+		if _, ok := properties["item_id"]; ok {
+			// Restore per-candidate identity without changing the shared query row.
+			properties = maps.Clone(properties)
+			properties["item_id"] = string(item.Id)
 		}
 	}
+	item.AddProperties(properties)
+	if d.transFunc != nil {
+		d.transFunc(user, item, ctx)
+		properties = item.GetProperties()
+	}
+	if d.filterParam == nil {
+		return true
+	}
+	result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, item)
+	if err != nil {
+		log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterFeatureStoreDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
+	}
+	return result && err == nil
+}
 
+func generateItemKeyData(userFeatures map[string]any, items []*Item, p *vm.Program) (map[string]string, error) {
+	m := make(map[string]string, len(items))
+	forEachItemKey(userFeatures, items, p, func(item *Item, key string) { m[string(item.Id)] = key })
 	return m, nil
+}
 
+func generateItemKeysByCandidate(userFeatures map[string]any, items []*Item, p *vm.Program) map[*Item]string {
+	if p == nil {
+		return nil
+	}
+	m := make(map[*Item]string, len(items))
+	forEachItemKey(userFeatures, items, p, func(item *Item, key string) { m[item] = key })
+	return m
+}
+
+func forEachItemKey(userFeatures map[string]any, items []*Item, p *vm.Program, save func(*Item, string)) {
+	if p == nil {
+		return
+	}
+	params := map[string]any{"user": userFeatures}
+	for _, item := range items {
+		itemFeatures := item.GetProperties()
+		itemFeatures["recall_name"] = item.RetrieveId
+		itemFeatures["item_id"] = string(item.Id)
+		params["item"] = itemFeatures
+		if output, err := expr.Run(p, params); err != nil {
+			log.Error(fmt.Sprintf("module=ItemStateFilterDao\terror=generate item key data failed, params:%v, err:%v", params, err))
+		} else if str := utils.ToString(output, ""); str != "" {
+			save(item, str)
+		} else {
+			log.Error(fmt.Sprintf("module=ItemStateFilterDao\terror=output error(%v), output:%v ", err, output))
+		}
+	}
 }
 
 func getItemKeyData(itemIdMap map[string]string, item *Item) string {

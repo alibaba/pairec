@@ -2756,15 +2756,11 @@ func TestEvaluateByDomainWithItemNoCachePollution(t *testing.T) {
 	}
 }
 
-// Configs that never reference the builtins must take the zero-allocation
-// fast path: no clone, no injection, shared maps passed through untouched.
+// Plain filters keep shared maps untouched without allocating an overlay.
 func TestFilterParamBuiltinFastPath(t *testing.T) {
 	plain := NewFilterParamWithConfig([]recconf.FilterParamConfig{
 		{Operator: "equal", Name: "state", Type: "int", Value: 1, Domain: "item"},
 	})
-	if !plain.noItemBuiltins {
-		t.Fatal("plain config should be marked as not referencing builtins")
-	}
 	item := NewItem("i1")
 	item.Score = 0.9
 	props := map[string]interface{}{"state": 1}
@@ -2785,15 +2781,19 @@ func TestFilterParamBuiltinFastPath(t *testing.T) {
 		}}},
 	}
 	for i, configs := range referencing {
-		if NewFilterParamWithConfig(configs).noItemBuiltins {
-			t.Errorf("case %d references builtins but was marked as plain", i)
+		if _, err := NewFilterParamWithConfig(configs).EvaluateByDomainWithItem(nil, props, item); err != nil {
+			t.Errorf("case %d: %v", i, err)
 		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		plain.EvaluateByDomainWithItem(nil, props, item)
+	}); allocs != 0 {
+		t.Fatalf("plain filter allocated: %v", allocs)
 	}
 }
 
-// In-place injection mutates the caller-owned map, keeps existing-key
-// precedence, and tolerates nil maps and nil items.
-func TestEvaluateByDomainWithItemInPlace(t *testing.T) {
+// Reading builtins preserves existing keys and tolerates nil maps and items.
+func TestEvaluateByDomainWithItemReadOnly(t *testing.T) {
 	p := NewFilterParamWithConfig([]recconf.FilterParamConfig{
 		{Operator: "expression", Value: "item.score > 0.5"},
 	})
@@ -2802,16 +2802,16 @@ func TestEvaluateByDomainWithItemInPlace(t *testing.T) {
 	item.RetrieveId = "r1"
 
 	props := map[string]interface{}{"state": 1}
-	result, err := p.EvaluateByDomainWithItemInPlace(nil, props, item)
+	result, err := p.EvaluateByDomainWithItem(nil, props, item)
 	if err != nil || !result {
 		t.Fatalf("expect item kept, result=%v err=%v", result, err)
 	}
-	if props["score"] != 0.8 || props["item_id"] != "abc" || props["recall_name"] != "r1" {
-		t.Errorf("builtins not injected in place: %v", props)
+	if len(props) != 1 || props["state"] != 1 {
+		t.Errorf("read-through changed properties: %v", props)
 	}
 
 	low := map[string]interface{}{"score": 0.1}
-	result, err = p.EvaluateByDomainWithItemInPlace(nil, low, item)
+	result, err = p.EvaluateByDomainWithItem(nil, low, item)
 	if err != nil || result {
 		t.Fatalf("existing score must take precedence, result=%v err=%v", result, err)
 	}
@@ -2819,14 +2819,14 @@ func TestEvaluateByDomainWithItemInPlace(t *testing.T) {
 		t.Errorf("existing score overwritten: %v", low["score"])
 	}
 
-	if _, err = p.EvaluateByDomainWithItemInPlace(nil, nil, item); err != nil {
+	if _, err = p.EvaluateByDomainWithItem(nil, nil, item); err != nil {
 		t.Fatalf("nil map must be tolerated: %v", err)
 	}
 	plain := NewFilterParamWithConfig([]recconf.FilterParamConfig{
 		{Operator: "equal", Name: "state", Type: "int", Value: 1, Domain: "item"},
 	})
 	untouched := map[string]interface{}{"state": 1}
-	if _, err = plain.EvaluateByDomainWithItemInPlace(nil, untouched, nil); err != nil {
+	if _, err = plain.EvaluateByDomainWithItem(nil, untouched, nil); err != nil {
 		t.Fatalf("nil item must be tolerated: %v", err)
 	}
 	if len(untouched) != 1 {

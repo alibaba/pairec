@@ -45,17 +45,20 @@ func NewItemStateFilterTablestoreDao(config recconf.FilterConfig) *ItemStateFilt
 
 func (d *ItemStateFilterTablestoreDao) Filter(user *User, items []*Item, ctx *context.RecommendContext) (ret []*Item) {
 	requestCount := 100
-	fields := make(map[string]bool, len(items))
+	fields := make(map[*Item]bool, len(items))
 	cpuCount := utils.MaxInt(int(math.Ceil(float64(len(items))/float64(requestCount))), 1)
 	requestCh := make(chan []interface{}, cpuCount)
 	maps := make(map[int][]interface{}, cpuCount)
 
 	index := 0
 	userFeatures := user.MakeUserFeatures2()
-	itemMap := make(map[string]*Item, len(items))
+	itemMap := make(map[string][]*Item, len(items))
 	for i, item := range items {
-		itemMap[string(item.Id)] = item
-		maps[index%cpuCount] = append(maps[index%cpuCount], string(item.Id))
+		id := string(item.Id)
+		if len(itemMap[id]) == 0 {
+			maps[index%cpuCount] = append(maps[index%cpuCount], id)
+		}
+		itemMap[id] = append(itemMap[id], item)
 		if (i+1)%requestCount == 0 {
 			index++
 		}
@@ -69,7 +72,7 @@ func (d *ItemStateFilterTablestoreDao) Filter(user *User, items []*Item, ctx *co
 	var wg sync.WaitGroup
 	var mu sync.Mutex
 
-	mergeFunc := func(maps map[string]bool) {
+	mergeFunc := func(maps map[*Item]bool) {
 		mu.Lock()
 		for k, v := range maps {
 			fields[k] = v
@@ -82,7 +85,7 @@ func (d *ItemStateFilterTablestoreDao) Filter(user *User, items []*Item, ctx *co
 			defer wg.Done()
 			select {
 			case idlist := <-requestCh:
-				fieldMap := make(map[string]bool, len(idlist))
+				fieldMap := make(map[*Item]bool, len(idlist))
 				batchGetRowRequest := new(tablestore.BatchGetRowRequest)
 				multiRowQueryCriteria := new(tablestore.MultiRowQueryCriteria)
 				if d.selectFields != "" {
@@ -102,7 +105,9 @@ func (d *ItemStateFilterTablestoreDao) Filter(user *User, items []*Item, ctx *co
 				if err != nil {
 					log.Error(fmt.Sprintf("module=ItemStateFilterTablestoreDao\terror=tablestore error(%v)", err))
 					for _, id := range idlist {
-						fieldMap[id.(string)] = true
+						for _, item := range itemMap[id.(string)] {
+							fieldMap[item] = true
+						}
 					}
 					mergeFunc(fieldMap)
 					return
@@ -118,15 +123,17 @@ func (d *ItemStateFilterTablestoreDao) Filter(user *User, items []*Item, ctx *co
 									for _, column := range row.Columns {
 										properties[column.ColumnName] = column.Value
 									}
-									if d.filterParam != nil {
-										result, err := d.filterParam.EvaluateByDomainWithItemInPlace(userFeatures, properties, itemMap[id])
-										if err != nil {
-											log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterTablestoreDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
-										} else if result {
-											fieldMap[id] = true
+									for _, item := range itemMap[id] {
+										if d.filterParam != nil {
+											result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, item)
+											if err != nil {
+												log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterTablestoreDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
+											} else if result {
+												fieldMap[item] = true
+											}
+										} else {
+											fieldMap[item] = true
 										}
-									} else {
-										fieldMap[id] = true
 									}
 
 								}
@@ -145,7 +152,7 @@ func (d *ItemStateFilterTablestoreDao) Filter(user *User, items []*Item, ctx *co
 	wg.Wait()
 
 	for _, item := range items {
-		if _, ok := fields[string(item.Id)]; ok {
+		if fields[item] {
 			ret = append(ret, item)
 		}
 	}
