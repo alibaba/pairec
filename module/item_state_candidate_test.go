@@ -2,6 +2,8 @@ package module
 
 import (
 	stdcontext "context"
+	"database/sql"
+	"database/sql/driver"
 	"fmt"
 	"io"
 	"maps"
@@ -384,5 +386,158 @@ func TestCandidateDefaultPropertiesStayReadOnly(t *testing.T) {
 	}
 	if !reflect.DeepEqual(props, before) {
 		t.Fatal("default properties polluted")
+	}
+}
+
+type hologresFakeConnector struct {
+	query func(args []driver.Value) ([][]driver.Value, error)
+}
+
+func (c *hologresFakeConnector) Connect(stdcontext.Context) (driver.Conn, error) {
+	return &hologresFakeConn{query: c.query}, nil
+}
+func (*hologresFakeConnector) Driver() driver.Driver { return nil }
+
+type hologresFakeConn struct {
+	query func(args []driver.Value) ([][]driver.Value, error)
+}
+
+func (c *hologresFakeConn) Prepare(string) (driver.Stmt, error) {
+	return &hologresFakeStmt{query: c.query}, nil
+}
+func (*hologresFakeConn) Close() error              { return nil }
+func (*hologresFakeConn) Begin() (driver.Tx, error) { return nil, nil }
+
+type hologresFakeStmt struct {
+	query func(args []driver.Value) ([][]driver.Value, error)
+}
+
+func (*hologresFakeStmt) Close() error                               { return nil }
+func (*hologresFakeStmt) NumInput() int                              { return -1 }
+func (*hologresFakeStmt) Exec([]driver.Value) (driver.Result, error) { return nil, nil }
+func (s *hologresFakeStmt) Query(args []driver.Value) (driver.Rows, error) {
+	rows, err := s.query(args)
+	if err != nil {
+		return nil, err
+	}
+	return &hologresFakeRows{rows: rows}, nil
+}
+
+type hologresFakeRows struct {
+	rows [][]driver.Value
+	idx  int
+}
+
+func (*hologresFakeRows) Columns() []string { return []string{"item_id", "state"} }
+func (*hologresFakeRows) Close() error      { return nil }
+func (r *hologresFakeRows) ColumnTypeScanType(index int) reflect.Type {
+	if index == 0 {
+		return reflect.TypeOf("")
+	}
+	return reflect.TypeOf(int64(0))
+}
+func (r *hologresFakeRows) Next(dest []driver.Value) error {
+	if r.idx >= len(r.rows) {
+		return io.EOF
+	}
+	copy(dest, r.rows[r.idx])
+	r.idx++
+	return nil
+}
+
+func TestHologresCandidateIsolation(t *testing.T) {
+	for _, mode := range []string{"query", "cache", "negative", "error", "transform"} {
+		for _, reverse := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/reverse=%v", mode, reverse), func(t *testing.T) {
+				var calls atomic.Int32
+				db := sql.OpenDB(&hologresFakeConnector{
+					query: func(args []driver.Value) ([][]driver.Value, error) {
+						calls.Add(1)
+						// Only one non-padding query key should be sent for shared candidates.
+						sharedCount := 0
+						for _, arg := range args {
+							if arg == "shared" {
+								sharedCount++
+							}
+						}
+						if sharedCount != 1 {
+							return nil, fmt.Errorf("expected single deduplicated query key, got %d", sharedCount)
+						}
+						if mode == "error" {
+							return nil, fmt.Errorf("hologres query error")
+						}
+						if mode == "negative" {
+							return nil, nil
+						}
+						return [][]driver.Value{{"shared", int64(1)}}, nil
+					},
+				})
+				defer db.Close()
+
+				program, err := expr.Compile(`"shared"`)
+				if err != nil {
+					t.Fatal(err)
+				}
+				dao := &ItemStateFilterHologresDao{
+					db:                  db,
+					table:               "state",
+					itemFieldName:       "item_id",
+					selectFields:        "state",
+					filterParam:         candidateFilter(),
+					stmtMap:             make(map[int]*sql.Stmt),
+					itmCache:            cache.New(cache.WithMaximumSize(20)),
+					generateUserProgram: program,
+					defaultFieldValues:  map[string]any{"state": int64(2)},
+				}
+				if mode == "cache" {
+					dao.itmCache.Put("shared", map[string]any{"state": int64(1)})
+				}
+				var transformed atomic.Int32
+				if mode == "transform" {
+					dao.transFunc = func(_ *User, item *Item, _ *context.RecommendContext) {
+						transformed.Add(1)
+						item.AddProperty("transformed", 1)
+					}
+				}
+
+				for attempt := 0; attempt < 2; attempt++ {
+					items, high := candidatePair("same", reverse)
+					if !reverse {
+						items[1].Id = "other"
+					} else {
+						items[0].Id = "other"
+					}
+					got := dao.Filter(NewUser("u1"), items, context.NewRecommendContext())
+					if mode == "error" {
+						if len(got) != 2 {
+							t.Fatalf("attempt=%d fail-open changed: %v", attempt, got)
+						}
+					} else if len(got) != 1 || got[0] != high {
+						t.Fatalf("attempt=%d Hologres mixed candidates: got=%v want=%v", attempt, got, high)
+					}
+					for _, item := range items {
+						if _, exists := item.GetProperties()["score"]; exists {
+							t.Fatal("score leaked into item properties")
+						}
+						if mode == "negative" && item.GetProperties()["state"] != int64(2) {
+							t.Fatalf("attempt=%d missing default property: %v", attempt, item.GetProperties())
+						}
+						if (mode == "query" || mode == "cache" || mode == "transform") && item.GetProperties()["state"] != int64(1) {
+							t.Fatalf("attempt=%d missing row property: %v", attempt, item.GetProperties())
+						}
+					}
+				}
+
+				wantCalls := int32(1)
+				if mode == "cache" {
+					wantCalls = 0
+				} else if mode == "error" {
+					wantCalls = 2
+				}
+				if calls.Load() != wantCalls || (mode == "transform" && transformed.Load() != 4) {
+					t.Fatalf("calls=%d want=%d transforms=%d", calls.Load(), wantCalls, transformed.Load())
+				}
+			})
+		}
 	}
 }

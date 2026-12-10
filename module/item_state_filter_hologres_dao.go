@@ -88,275 +88,260 @@ func (d *ItemStateFilterHologresDao) getStmt(key int) *sql.Stmt {
 }
 
 func (d *ItemStateFilterHologresDao) Filter(user *User, items []*Item, context *context.RecommendContext) (ret []*Item) {
-	fields := make(map[string]bool, len(items))
-	cpuCount := utils.MaxInt(int(math.Ceil(float64(len(items))/float64(requestCount))), 1)
-	requestCh := make(chan []interface{}, cpuCount)
-	maps := make(map[int][]interface{}, cpuCount)
-	itemMap := make(map[string]*Item, len(items))
-	index := 0
-	userFeatures := user.MakeUserFeatures2()
-	var itemIdGenMap map[string]string
-	if d.generateUserProgram != nil {
-		if m, err := generateItemKeyData(userFeatures, items, d.generateUserProgram); err == nil {
-			itemIdGenMap = m
-		}
+	if len(items) == 0 {
+		return
 	}
-	for i, item := range items {
-		itemId := getItemKeyData(itemIdGenMap, item)
+	fields := make(map[*Item]bool, len(items))
+	itemMap := make(map[string][]*Item, len(items))
+	missKeys := make([]interface{}, 0, len(items))
+	userFeatures := user.MakeUserFeatures2()
+	itemKeys := generateItemKeysByCandidate(userFeatures, items, d.generateUserProgram)
+	for _, item := range items {
+		itemId := string(item.Id)
+		if key, ok := itemKeys[item]; ok {
+			itemId = key
+		}
 		if d.itmCache != nil {
 			if attrs, ok := d.itmCache.GetIfPresent(itemId); ok {
 				properties := attrs.(map[string]interface{})
-				item.AddProperties(properties)
-				if d.transFunc != nil {
-					d.transFunc(user, item, context)
-					properties = item.GetProperties()
-				}
-				if d.filterParam != nil {
-					result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, item)
-					if err != nil {
-						log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterHologresDao\tevent=EvaluateFilterParam\terror=%v", context.RecommendId, err))
-					} else if result {
-						fields[itemId] = true
-					}
-				} else {
-					fields[itemId] = true
-				}
+				fields[item] = d.evaluateCandidate(user, item, properties, userFeatures, context)
 				continue
 			}
 		}
-		itemMap[itemId] = item
-		maps[index%cpuCount] = append(maps[index%cpuCount], itemId)
-		if (i+1)%requestCount == 0 {
-			index++
+		if len(itemMap[itemId]) == 0 {
+			missKeys = append(missKeys, itemId)
 		}
+		itemMap[itemId] = append(itemMap[itemId], item)
 	}
 
-	defer close(requestCh)
-	for _, idlist := range maps {
-		requestCh <- idlist
-	}
-
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-
-	mergeFunc := func(maps map[string]bool) {
-		mu.Lock()
-		for k, v := range maps {
-			fields[k] = v
+	if len(missKeys) > 0 {
+		cpuCount := utils.MaxInt(int(math.Ceil(float64(len(missKeys))/float64(requestCount))), 1)
+		requestCh := make(chan []interface{}, cpuCount)
+		defer close(requestCh)
+		for start := 0; start < len(missKeys); start += requestCount {
+			end := start + requestCount
+			if end > len(missKeys) {
+				end = len(missKeys)
+			}
+			// Cap the slice so padding "-1" below allocates a private backing array.
+			requestCh <- missKeys[start:end:end]
 		}
-		mu.Unlock()
-	}
-	for i := 0; i < cpuCount; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case idlist := <-requestCh:
-				fieldMap := make(map[string]bool, len(idlist))
-				addPropertyMap := make(map[string]struct{}, len(idlist))
-				builder := sqlbuilder.PostgreSQL.NewSelectBuilder()
-				builder.Select(d.itemFieldName)
-				if d.selectFields != "" {
-					builder.Select(d.itemFieldName + "," + d.selectFields)
-				}
-				builder.From(d.table)
-				if d.whereClause != "" {
-					builder.Where(d.whereClause)
-				}
-				// for use stmt, adjust idlist length
-				// if len(idlist) < 1000 && (len(idlist)%100 != 0) {
-				// c := (len(idlist)/100+1)*100 - len(idlist)
-				// for i := 0; i < c; i++ {
-				// idlist = append(idlist, "-1")
-				// }
-				// }
-				if len(idlist) < requestCount {
-					c := requestCount - len(idlist)
-					for i := 0; i < c; i++ {
-						idlist = append(idlist, "-1")
-					}
-				}
-				builder.Where(builder.In(d.itemFieldName, idlist...))
 
-				sqlquery, args := builder.Build()
-				stmtkey := len(idlist)
-				stmt := d.getStmt(stmtkey)
-				if stmt == nil {
-					d.mu.Lock()
-					stmt = d.stmtMap[stmtkey]
-					if stmt == nil {
-						stmt2, err := d.db.Prepare(sqlquery)
-						if err != nil {
-							log.Error(fmt.Sprintf("module=ItemStateFilterHologresDao\terror=hologres error(%v)", err))
-							// if error , not filter item
-							for _, id := range idlist {
-								fieldMap[id.(string)] = true
-							}
-							mergeFunc(fieldMap)
-							d.mu.Unlock()
-							return
-						}
-						d.stmtMap[stmtkey] = stmt2
-						stmt = stmt2
-						d.mu.Unlock()
-					} else {
-						d.mu.Unlock()
-					}
-				}
+		var wg sync.WaitGroup
+		var mu sync.Mutex
 
-				rowsChannel := make(chan *sql.Rows, 1)
-				ctx, cancel := gocontext.WithTimeout(gocontext.Background(), 200*time.Millisecond)
-				defer cancel()
-				// async invoke sql query
-				go func() {
-					rows, err := stmt.Query(args...)
-					if err != nil {
-						rowsChannel <- nil
-						log.Error(fmt.Sprintf("module=ItemStateFilterHologresDao\terror=hologres error(%v)", err))
-						return
-					}
-
-					// check query is timeout
-					select {
-					case <-ctx.Done():
-						if rows != nil {
-							rows.Close()
-						}
-						return
-					default:
-					}
-
-					rowsChannel <- rows
-					return
-				}()
-
-				var rows *sql.Rows
+		mergeFunc := func(maps map[*Item]bool) {
+			mu.Lock()
+			for k, v := range maps {
+				fields[k] = v
+			}
+			mu.Unlock()
+		}
+		for i := 0; i < cpuCount; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
 				select {
-				case <-ctx.Done():
-					log.Error(fmt.Sprintf("module=ItemStateFilterHologresDao\terror=hologres error(%v)", ctx.Err()))
-					for _, id := range idlist {
-						fieldMap[id.(string)] = true
-					}
-					mergeFunc(fieldMap)
-					return
-				case rows = <-rowsChannel:
-					if rows == nil {
+				case idlist := <-requestCh:
+					fieldMap := make(map[*Item]bool, len(idlist))
+					addPropertyMap := make(map[string]struct{}, len(idlist))
+					markFailOpen := func() {
 						for _, id := range idlist {
-							fieldMap[id.(string)] = true
+							for _, item := range itemMap[id.(string)] {
+								fieldMap[item] = true
+							}
 						}
 						mergeFunc(fieldMap)
+					}
+					builder := sqlbuilder.PostgreSQL.NewSelectBuilder()
+					builder.Select(d.itemFieldName)
+					if d.selectFields != "" {
+						builder.Select(d.itemFieldName + "," + d.selectFields)
+					}
+					builder.From(d.table)
+					if d.whereClause != "" {
+						builder.Where(d.whereClause)
+					}
+					// for use stmt, adjust idlist length
+					// if len(idlist) < 1000 && (len(idlist)%100 != 0) {
+					// c := (len(idlist)/100+1)*100 - len(idlist)
+					// for i := 0; i < c; i++ {
+					// idlist = append(idlist, "-1")
+					// }
+					// }
+					if len(idlist) < requestCount {
+						c := requestCount - len(idlist)
+						for i := 0; i < c; i++ {
+							idlist = append(idlist, "-1")
+						}
+					}
+					builder.Where(builder.In(d.itemFieldName, idlist...))
+
+					sqlquery, args := builder.Build()
+					stmtkey := len(idlist)
+					stmt := d.getStmt(stmtkey)
+					if stmt == nil {
+						d.mu.Lock()
+						stmt = d.stmtMap[stmtkey]
+						if stmt == nil {
+							stmt2, err := d.db.Prepare(sqlquery)
+							if err != nil {
+								log.Error(fmt.Sprintf("module=ItemStateFilterHologresDao\terror=hologres error(%v)", err))
+								// if error , not filter item
+								markFailOpen()
+								d.mu.Unlock()
+								return
+							}
+							d.stmtMap[stmtkey] = stmt2
+							stmt = stmt2
+							d.mu.Unlock()
+						} else {
+							d.mu.Unlock()
+						}
+					}
+
+					rowsChannel := make(chan *sql.Rows, 1)
+					ctx, cancel := gocontext.WithTimeout(gocontext.Background(), 200*time.Millisecond)
+					defer cancel()
+					// async invoke sql query
+					go func() {
+						rows, err := stmt.Query(args...)
+						if err != nil {
+							rowsChannel <- nil
+							log.Error(fmt.Sprintf("module=ItemStateFilterHologresDao\terror=hologres error(%v)", err))
+							return
+						}
+
+						// check query is timeout
+						select {
+						case <-ctx.Done():
+							if rows != nil {
+								rows.Close()
+							}
+							return
+						default:
+						}
+
+						rowsChannel <- rows
+						return
+					}()
+
+					var rows *sql.Rows
+					select {
+					case <-ctx.Done():
+						log.Error(fmt.Sprintf("module=ItemStateFilterHologresDao\terror=hologres error(%v)", ctx.Err()))
+						markFailOpen()
+						return
+					case rows = <-rowsChannel:
+						if rows == nil {
+							markFailOpen()
+							return
+						}
+					}
+
+					defer rows.Close()
+					columns, err := rows.ColumnTypes()
+					if err != nil {
+						log.Error(fmt.Sprintf("module=ItemStateFilterHologresDao\terror=hologres error(%v)", err))
+						// if error , not filter item
+						markFailOpen()
 						return
 					}
-				}
-
-				defer rows.Close()
-				columns, err := rows.ColumnTypes()
-				if err != nil {
-					log.Error(fmt.Sprintf("module=ItemStateFilterHologresDao\terror=hologres error(%v)", err))
-					// if error , not filter item
-					for _, id := range idlist {
-						fieldMap[id.(string)] = true
-					}
-					mergeFunc(fieldMap)
-					return
-				}
-				values := sqlutil.ColumnValues(columns)
-				for rows.Next() {
-					if err := rows.Scan(values...); err == nil {
-						properties := make(map[string]interface{}, len(values))
-						var id string
-						for i, column := range columns {
-							name := column.Name()
-							val := values[i]
-							if i == 0 {
-								switch v := val.(type) {
-								case *sql.NullString:
-									if v.Valid {
-										id = v.String
+					values := sqlutil.ColumnValues(columns)
+					for rows.Next() {
+						if err := rows.Scan(values...); err == nil {
+							properties := make(map[string]interface{}, len(values))
+							var id string
+							for i, column := range columns {
+								name := column.Name()
+								val := values[i]
+								if i == 0 {
+									switch v := val.(type) {
+									case *sql.NullString:
+										if v.Valid {
+											id = v.String
+										}
+									case *sql.NullInt32:
+										if v.Valid {
+											id = strconv.Itoa(int(v.Int32))
+										}
+									case *sql.NullInt64:
+										id = utils.ToString(v.Int64, "")
 									}
-								case *sql.NullInt32:
-									if v.Valid {
-										id = strconv.Itoa(int(v.Int32))
+									if id == "" {
+										break
 									}
-								case *sql.NullInt64:
-									id = utils.ToString(v.Int64, "")
+									continue
 								}
-								if id == "" {
-									break
-								}
-								continue
-							}
 
-							if value := sqlutil.ParseColumnValues(val); value != nil {
-								properties[name] = value
-							}
-						}
-						if d.itmCache != nil {
-							d.itmCache.Put(id, properties)
-						}
-						item := itemMap[id]
-						if item != nil {
-							item.AddProperties(properties)
-							addPropertyMap[id] = struct{}{}
-							if d.transFunc != nil {
-								d.transFunc(user, item, context)
-								properties = item.GetProperties()
-							}
-						}
-						if d.filterParam != nil {
-							result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, item)
-							if err != nil {
-								log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterHologresDao\tevent=EvaluateFilterParam\terror=%v", context.RecommendId, err))
-							} else if result {
-								fieldMap[id] = true
-							}
-						} else {
-							fieldMap[id] = true
-						}
-					}
-				}
-				// negative cache support: cache items not found in hologres
-				for _, id := range idlist {
-					itemId := id.(string)
-					if _, ok := addPropertyMap[itemId]; !ok {
-						if item, ok := itemMap[itemId]; ok {
-							if len(d.defaultFieldValues) > 0 {
-								item.AddProperties(d.defaultFieldValues)
+								if value := sqlutil.ParseColumnValues(val); value != nil {
+									properties[name] = value
+								}
 							}
 							if d.itmCache != nil {
-								d.itmCache.Put(itemId, d.defaultFieldValues)
+								d.itmCache.Put(id, properties)
 							}
-							properties := d.defaultFieldValues
-							if d.transFunc != nil {
-								d.transFunc(user, item, context)
-								properties = item.GetProperties()
-							}
-							if d.filterParam != nil {
-								result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, item)
-								if err != nil {
-									log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterHologresDao\tevent=EvaluateFilterParam\terror=%v", context.RecommendId, err))
-								} else if result {
-									fieldMap[itemId] = true
+							candidates := itemMap[id]
+							if len(candidates) > 0 {
+								addPropertyMap[id] = struct{}{}
+								for _, item := range candidates {
+									if item != nil {
+										fieldMap[item] = d.evaluateCandidate(user, item, properties, userFeatures, context)
+									}
 								}
-							} else {
-								fieldMap[itemId] = true
 							}
 						}
 					}
+					// negative cache support: cache items not found in hologres
+					for _, id := range idlist {
+						itemId := id.(string)
+						if _, ok := addPropertyMap[itemId]; !ok {
+							if candidates := itemMap[itemId]; len(candidates) > 0 {
+								addPropertyMap[itemId] = struct{}{}
+								if d.itmCache != nil {
+									d.itmCache.Put(itemId, d.defaultFieldValues)
+								}
+								for _, item := range candidates {
+									if item != nil {
+										fieldMap[item] = d.evaluateCandidate(user, item, d.defaultFieldValues, userFeatures, context)
+									}
+								}
+							}
+						}
+					}
+					mergeFunc(fieldMap)
+				default:
 				}
-				mergeFunc(fieldMap)
-			default:
-			}
-		}()
+			}()
+		}
+
+		wg.Wait()
 	}
 
-	wg.Wait()
-
 	for _, item := range items {
-		itemId := getItemKeyData(itemIdGenMap, item)
-		if _, ok := fields[itemId]; ok {
+		if fields[item] {
 			ret = append(ret, item)
 		}
 	}
 	return
+}
+
+func (d *ItemStateFilterHologresDao) evaluateCandidate(user *User, item *Item, properties, userFeatures map[string]interface{}, context *context.RecommendContext) bool {
+	if len(properties) > 0 {
+		item.AddProperties(properties)
+	}
+	evalProps := properties
+	if d.transFunc != nil {
+		d.transFunc(user, item, context)
+		evalProps = item.GetProperties()
+	}
+	if d.filterParam == nil {
+		return true
+	}
+	result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, evalProps, item)
+	if err != nil {
+		log.Error(fmt.Sprintf("requestId=%smodule=ItemStateFilterHologresDao\tevent=EvaluateFilterParam\terror=%v", context.RecommendId, err))
+		return false
+	}
+	return result
 }
