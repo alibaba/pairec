@@ -11,7 +11,6 @@ import (
 	"github.com/alibaba/pairec/v2/utils"
 
 	"github.com/expr-lang/expr"
-	"github.com/expr-lang/expr/ast"
 	"github.com/expr-lang/expr/vm"
 )
 
@@ -1751,20 +1750,20 @@ func NewExpressionFilterOp(config recconf.FilterParamConfig) *ExpressionFilterOp
 
 	if value, ok := config.Value.(string); ok {
 		options := append([]expr.Option{expr.AllowUndefinedVariables(), expr.AsBool()}, utils.ExprFunctions()...)
-		if program, err := expr.Compile(value, options...); err != nil {
+		visitor := &itemPropVisitor{itemDomain: op.OpDomain() == ITEM}
+		// Inspect the unoptimized AST before constant folding so plan selection
+		// matches the AST that expr.Patch observes on the patched compile pass.
+		if program, err := expr.Compile(value, append(options[:len(options):len(options)], expr.Patch(visitor))...); err != nil {
 			log.Error(fmt.Sprintf("event=NewExpressionFilterOp\terr=%v", err))
 		} else {
 			op.filterProg = program
-			visitor := &itemPropVisitor{itemDomain: op.OpDomain() == ITEM}
-			node := program.Node()
-			ast.Walk(&node, visitor)
 			op.needsMaterialize = visitor.shadowed || visitor.identifiers != visitor.members
 			if visitor.builtins && !op.needsMaterialize {
-				visitor = &itemPropVisitor{itemDomain: op.OpDomain() == ITEM, patch: true}
-				options = append(options, expr.Env(map[string]any{
+				patchVisitor := &itemPropVisitor{itemDomain: op.OpDomain() == ITEM, patch: true}
+				patchOptions := append(options[:len(options):len(options)], expr.Env(map[string]any{
 					"properties": map[string]any{}, "user": map[string]any{}, "item": map[string]any{}, "__pairec_item": (*Item)(nil),
-				}), expr.Patch(visitor))
-				if patched, err := expr.Compile(value, options...); err != nil {
+				}), expr.Patch(patchVisitor))
+				if patched, err := expr.Compile(value, patchOptions...); err != nil {
 					// Preserve evaluation through materialization if patching fails.
 					op.needsMaterialize = true
 				} else {

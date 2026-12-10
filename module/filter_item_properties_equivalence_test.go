@@ -77,6 +77,9 @@ func TestItemExpressionCompatibility(t *testing.T) {
 		for _, expression := range []string{
 			`item.score > 0.5 && user.score == 0.2`,
 			`item["score"] > 0.5 && item.item_id == "i1"`,
+			`item["sco" + "re"] == 0.8`,
+			`("sco" + "re") in item`,
+			`properties["sco" + "re"] > 0.5`,
 			`"score" in item && "missing" not in item`,
 			`properties.score > 0.5`,
 			`let k = user.key; item[k] > 0.5`,
@@ -184,6 +187,8 @@ func TestItemExpressionPlanSelection(t *testing.T) {
 		{`item.ctr_score > 0.5`, false, false},
 		{`user.credit_score > 0.5`, false, false},
 		{`item[user.key] > 0.5`, false, true},
+		{`item["sco" + "re"] == 0.8`, false, true},
+		{`("sco" + "re") in item`, false, true},
 		{`len(item) > 0`, false, true},
 		{`let row = item; row.score > 0.5`, false, true},
 	} {
