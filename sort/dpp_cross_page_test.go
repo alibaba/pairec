@@ -909,3 +909,228 @@ func TestDPPWithWindowPrefixAbnormalContractMatrix(t *testing.T) {
 		}
 	}
 }
+
+func TestDPPSortKernelMatrixPrefixLayout(t *testing.T) {
+	for _, n := range []int{1, 8, 31} {
+		for _, dim := range []int{4, 64} {
+			for _, p := range []int{0, 1, 3} {
+				for _, rank1 := range []bool{false, true} {
+					t.Run(fmt.Sprintf("n%d_d%d_p%d_rank1%t", n, dim, p, rank1), func(t *testing.T) {
+						rng := rand.New(rand.NewSource(42))
+						s := newCrossPageDPP(p > 0)
+						features := mat.NewDense(p+n, dim+1, nil)
+						items := make([]*module.Item, n)
+						weights := make([]float64, n)
+						makeRow := func() []float64 {
+							v := make([]float64, dim)
+							for j := range v {
+								v[j] = rng.NormFloat64()
+								if rank1 {
+									v[j] = float64(j + 1)
+								}
+							}
+							floats.Scale(1/floats.Norm(v, 2), v)
+							return v
+						}
+						for i := range items {
+							items[i] = module.NewItem(fmt.Sprintf("c%d", i))
+							items[i].Score = 0.25 + float64(n-i)/float64(n)
+							items[i].Embedding = makeRow()
+							weights[i] = math.Exp(items[i].Score)
+							row := append(cloneEmbedding(items[i].Embedding), 1)
+							floats.Scale(1/math.Sqrt2, row)
+							features.SetRow(p+i, row)
+						}
+						prev := make([][]float64, p)
+						for i := range prev {
+							prev[i] = append(makeRow(), 1)
+							floats.Scale(1/math.Sqrt2, prev[i])
+							features.SetRow(i, prev[i])
+						}
+						var sim mat.Dense
+						sim.Mul(features, features.T())
+						diag := mat.NewDense(p+n, p+n, nil)
+						for i := 0; i < p; i++ {
+							diag.Set(i, i, floats.Max(weights))
+						}
+						for i, w := range weights {
+							diag.Set(p+i, p+i, w)
+						}
+						var want mat.Dense
+						want.Mul(diag, &sim)
+						want.Mul(&want, diag)
+						got, err := s.kernelMatrix(newDPPContext(n, nil), items, dim, true, prev)
+						if err != nil {
+							t.Fatal(err)
+						}
+						rows, cols := got.Dims()
+						if rows != p+n || cols != p+n {
+							t.Fatalf("unexpected kernel dimensions: %dx%d", rows, cols)
+						}
+						for i := 0; i < p+n; i++ {
+							for j := 0; j < p+n; j++ {
+								if math.Float64bits(got.At(i, j)) != math.Float64bits(want.At(i, j)) {
+									t.Fatalf("kernel[%d,%d]: want %g got %g", i, j, want.At(i, j), got.At(i, j))
+								}
+							}
+						}
+						for _, ws := range []int{1, 3, 10} {
+							assert.Equal(t, DPPWithWindowPrefix(&want, n, ws, p, nil), DPPWithWindowPrefix(got, n, ws, p, nil))
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+func TestDPPSortKernelMatrixNonFiniteCompatibility(t *testing.T) {
+	for _, p := range []int{0, 1, 3} {
+		for _, kind := range []string{"nan_score", "nan_embedding", "inf_embedding", "overflow_similarity", "overflow_scaling"} {
+			t.Run(fmt.Sprintf("p%d_%s", p, kind), func(t *testing.T) {
+				s := newCrossPageDPP(p > 0)
+				items := newDPPItems(s, []float64{3, 2, 1}, dppVecA, dppVecB, dppVecC)
+				switch kind {
+				case "nan_score":
+					items[1].Score = math.NaN()
+				case "nan_embedding":
+					items[1].Embedding[0] = math.NaN()
+				case "inf_embedding":
+					items[1].Embedding[0] = math.Inf(1)
+				case "overflow_similarity":
+					items[1].Embedding[0] = 1e200
+				case "overflow_scaling":
+					items[1].Embedding[0] = 1e150
+					items[1].Score = 300
+				}
+				prev := make([][]float64, p)
+				for i := range prev {
+					prev[i] = []float64{0, 0, 0, 1 / math.Sqrt2, 1 / math.Sqrt2}
+				}
+				features := mat.NewDense(p+3, 5, nil)
+				weights := make([]float64, 3)
+				for i, row := range prev {
+					features.SetRow(i, row)
+				}
+				for i, item := range items {
+					row := append(cloneEmbedding(item.Embedding), 1)
+					floats.Scale(1/math.Sqrt2, row)
+					features.SetRow(p+i, row)
+					weights[i] = math.Exp(item.Score)
+				}
+				var sim mat.Dense
+				sim.Mul(features, features.T())
+				diag := mat.NewDense(p+3, p+3, nil)
+				for i := 0; i < p; i++ {
+					diag.Set(i, i, floats.Max(weights))
+				}
+				for i, w := range weights {
+					diag.Set(p+i, p+i, w)
+				}
+				var want mat.Dense
+				want.Mul(diag, &sim)
+				want.Mul(&want, diag)
+				L, err := s.kernelMatrix(newDPPContext(3, nil), items, 4, true, prev)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for i := 0; i < p+3; i++ {
+					for j := 0; j < p+3; j++ {
+						g, w := L.At(i, j), want.At(i, j)
+						if !(math.IsNaN(g) && math.IsNaN(w)) && math.Float64bits(g) != math.Float64bits(w) {
+							t.Fatalf("kernel[%d,%d]: want %g got %g", i, j, w, g)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestScaleFiniteKernelSuccess(t *testing.T) {
+	for _, strided := range []bool{false, true} {
+		for _, underflow := range []bool{false, true} {
+			t.Run(fmt.Sprintf("strided%t_underflow%t", strided, underflow), func(t *testing.T) {
+				parent := mat.NewDense(5, 6, nil)
+				for i := range parent.RawMatrix().Data {
+					parent.RawMatrix().Data[i] = 77
+				}
+				S := mat.NewDense(3, 3, nil)
+				if strided {
+					S = parent.Slice(1, 4, 2, 5).(*mat.Dense)
+				}
+				S.SetRow(0, []float64{4, -2, 0})
+				S.SetRow(1, []float64{-2, 3, math.Copysign(0, -1)})
+				S.SetRow(2, []float64{0, math.Copysign(0, -1), 2})
+				weights := []float64{0.5, 2, 3}
+				if underflow {
+					weights[2] = math.Exp(-740)
+				}
+				diag := mat.NewDense(3, 3, nil)
+				for i, w := range weights {
+					diag.Set(i, i, w)
+				}
+				var want mat.Dense
+				want.Mul(diag, S)
+				want.Mul(&want, diag)
+				storage := S.RawMatrix().Data
+				if !scaleFiniteKernel(S, weights) {
+					t.Fatal("finite kernel was rejected")
+				}
+				if &storage[0] != &S.RawMatrix().Data[0] {
+					t.Fatal("scaling replaced the matrix storage")
+				}
+				for i := 0; i < 3; i++ {
+					for j := 0; j < 3; j++ {
+						if math.Float64bits(S.At(i, j)) != math.Float64bits(want.At(i, j)) {
+							t.Fatalf("kernel[%d,%d]: want %g got %g", i, j, want.At(i, j), S.At(i, j))
+						}
+					}
+				}
+				for i := 0; i < 5; i++ {
+					for j := 0; j < 6; j++ {
+						if (!strided || i < 1 || i >= 4 || j < 2 || j >= 5) && parent.At(i, j) != 77 {
+							t.Fatal("scaling wrote outside the matrix view")
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestScaleFiniteKernelRejectKeepsMatrix(t *testing.T) {
+	for _, kind := range []string{"nan_weight", "inf_weight", "nan_similarity", "inf_similarity", "left_overflow", "right_overflow"} {
+		t.Run(kind, func(t *testing.T) {
+			parent := mat.NewDense(5, 6, nil)
+			S := parent.Slice(1, 4, 2, 5).(*mat.Dense)
+			S.SetRow(0, []float64{4, -2, 0})
+			S.SetRow(1, []float64{-2, 3, 0.25})
+			S.SetRow(2, []float64{0, 0.25, 2})
+			weights := []float64{0.5, 2, 3}
+			switch kind {
+			case "nan_weight":
+				weights[2] = math.NaN()
+			case "inf_weight":
+				weights[2] = math.Inf(1)
+			case "nan_similarity":
+				S.Set(2, 2, math.NaN())
+			case "inf_similarity":
+				S.Set(2, 2, math.Inf(1))
+			case "left_overflow":
+				S.Set(2, 2, math.MaxFloat64)
+			case "right_overflow":
+				S.Set(2, 2, math.MaxFloat64/4)
+			}
+			before := append([]float64(nil), parent.RawMatrix().Data...)
+			if scaleFiniteKernel(S, weights) {
+				t.Fatal("non-finite kernel was accepted")
+			}
+			for i, v := range parent.RawMatrix().Data {
+				if math.Float64bits(v) != math.Float64bits(before[i]) {
+					t.Fatalf("rejected scaling changed storage at %d", i)
+				}
+			}
+		})
+	}
+}

@@ -568,8 +568,10 @@ func (s *DPPSort) kernelMatrix(context *context.RecommendContext, items []*modul
 	}
 
 	itemSize := len(items)
+	prevSize := len(prevRows)
+	totalSize := prevSize + itemSize
 	rawScores := make([]float64, 0, itemSize)
-	featureMat := mat.NewDense(itemSize, lenEmb+1, nil)
+	featureMat := mat.NewDense(totalSize, lenEmb+1, nil)
 	for row, item := range items {
 		item.AddAlgoScore("dpp_relevance_score", relevanceScore[row])
 		embs := s.GenerateEmbedding(context, item)
@@ -590,7 +592,7 @@ func (s *DPPSort) kernelMatrix(context *context.RecommendContext, items []*modul
 			}
 			embs = append(embs, 1)
 			floats.Scale(1/math.Sqrt2, embs)
-			featureMat.SetRow(row, embs)
+			featureMat.SetRow(prevSize+row, embs)
 			rawScores = append(rawScores, math.Exp(alpha*relevanceScore[row]))
 		} else if len(embs) > 0 {
 			if len(embs) != lenEmb {
@@ -606,7 +608,7 @@ func (s *DPPSort) kernelMatrix(context *context.RecommendContext, items []*modul
 			} else {
 				embs = append(embs, 0)
 			}
-			featureMat.SetRow(row, embs)
+			featureMat.SetRow(prevSize+row, embs)
 			rawScores = append(rawScores, math.Exp(alpha*relevanceScore[row]))
 		} else {
 			context.LogWarning(fmt.Sprintf("not find embedding of item id:%s, generate random embedding", item.Id))
@@ -618,56 +620,80 @@ func (s *DPPSort) kernelMatrix(context *context.RecommendContext, items []*modul
 			floats.Scale(1/normV, embedding)
 			embedding = append(embedding, 1)
 			floats.Scale(1/math.Sqrt2, embedding)
-			featureMat.SetRow(row, embedding)
+			featureMat.SetRow(prevSize+row, embedding)
 			rawScores = append(rawScores, math.Exp(alpha*relevanceScore[row]))
+		}
+	}
+
+	prevWeight := 0.0
+	if prevSize > 0 {
+		// Prefix rows for the previous-page items: their own relevance weight
+		// cancels out of the Schur complement, so it only needs to stay on the
+		// candidates' scale to keep the greedy gain clear of the epsilon cutoff.
+		prevWeight = floats.Max(rawScores)
+		// A finite weight can still overflow when squared in the kernel.
+		if !isFinite(prevWeight * prevWeight) {
+			return nil, errors.New("non-finite relevance score for cross-page prefix")
+		}
+		for row, values := range prevRows {
+			featureMat.SetRow(row, values)
 		}
 	}
 
 	var similarities mat.Dense
 	similarities.Mul(featureMat, featureMat.T())
-
-	ruDiag := mat.NewDense(itemSize, itemSize, nil)
+	if prevSize > 0 {
+		weights := make([]float64, totalSize)
+		for i := 0; i < prevSize; i++ {
+			weights[i] = prevWeight
+		}
+		copy(weights[prevSize:], rawScores)
+		// Fall back to Dense.Mul to preserve non-finite propagation.
+		if scaleFiniteKernel(&similarities, weights) {
+			return &similarities, nil
+		}
+	}
+	ruDiag := mat.NewDense(totalSize, totalSize, nil)
+	for i := 0; i < prevSize; i++ {
+		ruDiag.Set(i, i, prevWeight)
+	}
 	for i, v := range rawScores {
-		ruDiag.Set(i, i, v)
+		ruDiag.Set(prevSize+i, prevSize+i, v)
 	}
 	var kernelMat mat.Dense
 	kernelMat.Mul(ruDiag, &similarities)
 	kernelMat.Mul(&kernelMat, ruDiag)
+	return &kernelMat, nil
+}
 
-	if len(prevRows) == 0 {
-		return &kernelMat, nil
+// Validate before writing so rejected inputs can use the original matrix.
+func scaleFiniteKernel(similarities *mat.Dense, weights []float64) bool {
+	raw := similarities.RawMatrix()
+	for _, w := range weights {
+		if !isFinite(w) {
+			return false
+		}
 	}
-
-	// Prefix rows for the previous-page items: their own relevance weight
-	// cancels out of the Schur complement, so it only needs to stay on the
-	// candidates' scale to keep the greedy gain clear of the epsilon cutoff.
-	prevWeight := floats.Max(rawScores)
-	// A finite weight can still overflow when squared in the kernel.
-	if !isFinite(prevWeight * prevWeight) {
-		return nil, errors.New("non-finite relevance score for cross-page prefix")
+	for i, wi := range weights {
+		row := raw.Data[i*raw.Stride : i*raw.Stride+len(weights)]
+		for j, v := range row {
+			if !isFinite(v) || !isFinite(wi*v) || !isFinite((wi*v)*weights[j]) {
+				return false
+			}
+		}
 	}
-	prevSize := len(prevRows)
-	totalSize := prevSize + itemSize
-	prevFeatureMat := mat.NewDense(totalSize, lenEmb+1, nil)
-	for row, values := range prevRows {
-		prevFeatureMat.SetRow(row, values)
+	for i, wi := range weights {
+		row := raw.Data[i*raw.Stride : i*raw.Stride+len(weights)]
+		for j, v := range row {
+			value := (wi * v) * weights[j]
+			if value == 0 {
+				// Match Dense.Mul's positive-zero accumulation.
+				value = 0
+			}
+			row[j] = value
+		}
 	}
-	for row := 0; row < itemSize; row++ {
-		prevFeatureMat.SetRow(prevSize+row, featureMat.RawRowView(row))
-	}
-	var totalSim mat.Dense
-	totalSim.Mul(prevFeatureMat, prevFeatureMat.T())
-	totalDiag := mat.NewDense(totalSize, totalSize, nil)
-	for i := 0; i < prevSize; i++ {
-		totalDiag.Set(i, i, prevWeight)
-	}
-	for i, v := range rawScores {
-		totalDiag.Set(prevSize+i, prevSize+i, v)
-	}
-	var totalKernel mat.Dense
-	totalKernel.Mul(totalDiag, &totalSim)
-	totalKernel.Mul(&totalKernel, totalDiag)
-	return &totalKernel, nil
+	return true
 }
 
 func DPPWithWindow(L *mat.Dense, topN int, windowSize int) []int {
