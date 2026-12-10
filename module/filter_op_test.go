@@ -2595,3 +2595,241 @@ func TestExpressionFilterOp(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluateByDomainWithItem(t *testing.T) {
+	highScoreItem := NewItem("abc")
+	highScoreItem.Score = 0.8
+	highScoreItem.RetrieveId = "u2i"
+
+	lowScoreItem := NewItem("abc")
+	lowScoreItem.Score = 0.3
+
+	noRecallItem := NewItem("abc")
+	noRecallItem.Score = 0.8
+
+	testcases := []struct {
+		Config         []recconf.FilterParamConfig
+		UserProperties map[string]interface{}
+		ItemProperties map[string]interface{}
+		Item           *Item
+		Expect         bool
+	}{
+		{
+			Config: []recconf.FilterParamConfig{ // score builtin
+				{
+					Operator: "expression",
+					Value:    "item.score > 0.5",
+				},
+			},
+			ItemProperties: map[string]interface{}{},
+			Item:           highScoreItem,
+			Expect:         true,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // score builtin, filtered
+				{
+					Operator: "expression",
+					Value:    "item.score > 0.5",
+				},
+			},
+			ItemProperties: map[string]interface{}{},
+			Item:           lowScoreItem,
+			Expect:         false,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // greater op on score builtin
+				{
+					Name:     "score",
+					Operator: "greater",
+					Type:     "float",
+					Value:    0.5,
+				},
+			},
+			ItemProperties: map[string]interface{}{},
+			Item:           highScoreItem,
+			Expect:         true,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // item_id and recall_name builtins
+				{
+					Operator: "expression",
+					Value:    `item.item_id == "abc" && item.recall_name == "u2i"`,
+				},
+			},
+			ItemProperties: map[string]interface{}{},
+			Item:           highScoreItem,
+			Expect:         true,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // existing keys take precedence
+				{
+					Operator: "expression",
+					Value:    `item.score < 0.5 && item.item_id == "col_id" && item.recall_name == "col_recall"`,
+				},
+			},
+			ItemProperties: map[string]interface{}{
+				"score":       0.1,
+				"item_id":     "col_id",
+				"recall_name": "col_recall",
+			},
+			Item:   highScoreItem,
+			Expect: true,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // empty RetrieveId not injected
+				{
+					Operator: "expression",
+					Value:    "item.recall_name == nil",
+				},
+			},
+			ItemProperties: map[string]interface{}{},
+			Item:           noRecallItem,
+			Expect:         true,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // nil item keeps legacy behavior
+				{
+					Operator: "expression",
+					Value:    "item.score == nil",
+				},
+			},
+			ItemProperties: map[string]interface{}{},
+			Item:           nil,
+			Expect:         true,
+		},
+		{
+			Config: []recconf.FilterParamConfig{ // nil properties map
+				{
+					Operator: "expression",
+					Value:    "item.score > 0.5",
+				},
+			},
+			ItemProperties: nil,
+			Item:           highScoreItem,
+			Expect:         true,
+		},
+	}
+
+	for _, testcase := range testcases {
+		filterParam := NewFilterParamWithConfig(testcase.Config)
+
+		result, err := filterParam.EvaluateByDomainWithItem(testcase.UserProperties, testcase.ItemProperties, testcase.Item)
+
+		if err != nil {
+			t.Error(err)
+		}
+
+		if result != testcase.Expect {
+			t.Error(testcase, "result error", result, testcase.Expect)
+		}
+	}
+}
+
+func TestEvaluateByDomainWithItemNoCachePollution(t *testing.T) {
+	cached := map[string]interface{}{"status": 1}
+	item := NewItem("abc")
+	item.Score = 0.8
+	item.RetrieveId = "u2i"
+
+	filterParam := NewFilterParamWithConfig([]recconf.FilterParamConfig{
+		{
+			Operator: "expression",
+			Value:    "item.score > 0.5",
+		},
+	})
+
+	result, err := filterParam.EvaluateByDomainWithItem(nil, cached, item)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !result {
+		t.Fatal("expect item kept")
+	}
+
+	if len(cached) != 1 {
+		t.Errorf("cached map polluted, len=%d", len(cached))
+	}
+	for _, key := range []string{"score", "item_id", "recall_name"} {
+		if _, ok := cached[key]; ok {
+			t.Errorf("cached map polluted by key %s", key)
+		}
+	}
+}
+
+// Plain filters keep shared maps untouched without allocating an overlay.
+func TestFilterParamBuiltinFastPath(t *testing.T) {
+	plain := NewFilterParamWithConfig([]recconf.FilterParamConfig{
+		{Operator: "equal", Name: "state", Type: "int", Value: 1, Domain: "item"},
+	})
+	item := NewItem("i1")
+	item.Score = 0.9
+	props := map[string]interface{}{"state": 1}
+	result, err := plain.EvaluateByDomainWithItem(nil, props, item)
+	if err != nil || !result {
+		t.Fatalf("expect item kept, result=%v err=%v", result, err)
+	}
+	if len(props) != 1 {
+		t.Errorf("fast path must not inject into the passed map, len=%d", len(props))
+	}
+
+	referencing := [][]recconf.FilterParamConfig{
+		{{Operator: "greater", Name: "score", Type: "int", Value: 0}},
+		{{Operator: "expression", Value: "item.score > 0.5"}},
+		{{Operator: "equal", Name: "x", Type: "string", Value: "item.score"}},
+		{{Operator: "bool", Configs: []recconf.FilterParamConfig{
+			{Operator: "expression", Value: "item.recall_name == 'r'"},
+		}}},
+	}
+	for i, configs := range referencing {
+		if _, err := NewFilterParamWithConfig(configs).EvaluateByDomainWithItem(nil, props, item); err != nil {
+			t.Errorf("case %d: %v", i, err)
+		}
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		plain.EvaluateByDomainWithItem(nil, props, item)
+	}); allocs != 0 {
+		t.Fatalf("plain filter allocated: %v", allocs)
+	}
+}
+
+// Reading builtins preserves existing keys and tolerates nil maps and items.
+func TestEvaluateByDomainWithItemReadOnly(t *testing.T) {
+	p := NewFilterParamWithConfig([]recconf.FilterParamConfig{
+		{Operator: "expression", Value: "item.score > 0.5"},
+	})
+	item := NewItem("abc")
+	item.Score = 0.8
+	item.RetrieveId = "r1"
+
+	props := map[string]interface{}{"state": 1}
+	result, err := p.EvaluateByDomainWithItem(nil, props, item)
+	if err != nil || !result {
+		t.Fatalf("expect item kept, result=%v err=%v", result, err)
+	}
+	if len(props) != 1 || props["state"] != 1 {
+		t.Errorf("read-through changed properties: %v", props)
+	}
+
+	low := map[string]interface{}{"score": 0.1}
+	result, err = p.EvaluateByDomainWithItem(nil, low, item)
+	if err != nil || result {
+		t.Fatalf("existing score must take precedence, result=%v err=%v", result, err)
+	}
+	if low["score"] != 0.1 {
+		t.Errorf("existing score overwritten: %v", low["score"])
+	}
+
+	if _, err = p.EvaluateByDomainWithItem(nil, nil, item); err != nil {
+		t.Fatalf("nil map must be tolerated: %v", err)
+	}
+	plain := NewFilterParamWithConfig([]recconf.FilterParamConfig{
+		{Operator: "equal", Name: "state", Type: "int", Value: 1, Domain: "item"},
+	})
+	untouched := map[string]interface{}{"state": 1}
+	if _, err = plain.EvaluateByDomainWithItem(nil, untouched, nil); err != nil {
+		t.Fatalf("nil item must be tolerated: %v", err)
+	}
+	if len(untouched) != 1 {
+		t.Errorf("nil item must not inject, len=%d", len(untouched))
+	}
+}

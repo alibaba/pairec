@@ -79,15 +79,13 @@ func (d *ItemStateFilterFeatureViewCacheDao) Filter(user *User, items []*Item, c
 	joinId := cache.JoinId()
 
 	userFeatures := user.MakeUserFeatures2()
-	var itemIdGenMap map[string]string
-	if d.generateUserProgram != nil {
-		if m, err := generateItemKeyData(userFeatures, items, d.generateUserProgram); err == nil {
-			itemIdGenMap = m
-		}
-	}
+	itemKeys := generateItemKeysByCandidate(userFeatures, items, d.generateUserProgram)
 
 	for _, item := range items {
-		itemId := getItemKeyData(itemIdGenMap, item)
+		itemId := string(item.Id)
+		if key, ok := itemKeys[item]; ok {
+			itemId = key
+		}
 
 		properties, found := cache.Get(itemId)
 		if !found {
@@ -116,7 +114,7 @@ func (d *ItemStateFilterFeatureViewCacheDao) Filter(user *User, items []*Item, c
 		}
 
 		if d.filterParam != nil {
-			result, err := d.filterParam.EvaluateByDomain(userFeatures, properties)
+			result, err := d.filterParam.EvaluateByDomainWithItem(userFeatures, properties, item)
 			if err != nil {
 				log.Error(fmt.Sprintf("requestId=%s\tmodule=ItemStateFilterFeatureViewCacheDao\tevent=EvaluateFilterParam\terror=%v", ctx.RecommendId, err))
 			} else if result {

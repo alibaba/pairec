@@ -71,7 +71,7 @@ func (a *Action) Do(user *module.User, items []*module.Item, context *context.Re
 
 	case FilterAction:
 		if a.filter != nil {
-			filterData := filter.FilterData{Data: items, Uid: user.Id, Context: context}
+			filterData := filter.FilterData{Data: items, Uid: user.Id, Context: context, User: user}
 
 			a.filter.Filter(&filterData)
 			return filterData.Data.([]*module.Item)

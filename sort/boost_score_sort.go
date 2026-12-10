@@ -77,7 +77,10 @@ func (s *BoostScoreSort) doSort(sortData *SortData) error {
 	for _, item := range items {
 		properties := item.GetCloneFeatures()
 		for _, condition := range s.conditions {
-			if flag, err := condition.filterParam.EvaluateByDomain(userProperties, properties); err == nil && flag {
+			if flag, err := condition.filterParam.EvaluateByDomainWithItem(userProperties, properties, item); err == nil && flag {
+				if properties == nil {
+					properties = make(map[string]interface{}, 1)
+				}
 				properties["score"] = item.Score
 				result, err := condition.evaluableExpression.Evaluate(properties)
 				if err != nil {
@@ -90,6 +93,9 @@ func (s *BoostScoreSort) doSort(sortData *SortData) error {
 								sortData.Context.RecommendId, s.name, item.Id, item.Score, value))
 						}
 						item.Score = value
+						// Keep the shared score in sync so later conditions
+						// evaluate against the updated score.
+						properties["score"] = value
 					}
 				}
 				if !s.filterAll {
