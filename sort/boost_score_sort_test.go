@@ -189,4 +189,27 @@ func TestBoostScoreSort(t *testing.T) {
 		assert.Equal(t, 0.2, result[1].Score)
 	})
 
+	t.Run("boost_score_sort_nil_properties_builtin", func(t *testing.T) {
+		item := &module.Item{Id: "item_1", Score: 0.8}
+		config := recconf.SortConfig{
+			BoostScoreConditions: []recconf.BoostScoreCondition{
+				{
+					Conditions: []recconf.FilterParamConfig{
+						{Operator: "expression", Value: "item.score > 0.5"},
+					},
+					Expression: "score * 10",
+				},
+			},
+		}
+		sortData := SortData{
+			Data:    []*module.Item{item},
+			User:    module.NewUser("u1"),
+			Context: &context.RecommendContext{RecommendId: "test_req"},
+		}
+		NewBoostScoreSort(config).Sort(&sortData)
+
+		result := sortData.Data.([]*module.Item)
+		assert.Equal(t, float64(8), result[0].Score)
+	})
+
 }

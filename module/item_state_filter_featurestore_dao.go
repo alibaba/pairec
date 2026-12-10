@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -18,6 +17,10 @@ import (
 	"github.com/expr-lang/expr/vm"
 	"github.com/goburrow/cache"
 )
+
+type negativeCacheEntry struct {
+	values map[string]any
+}
 
 type ItemStateFilterFeatureStoreDao struct {
 	fsClient            *fs.FSClient
@@ -102,9 +105,16 @@ func (d *ItemStateFilterFeatureStoreDao) Filter(user *User, items []*Item, ctx *
 		}
 		if d.itmCache != nil {
 			if attrs, ok := d.itmCache.GetIfPresent(itemId); ok {
-				properties := attrs.(map[string]any)
-				// Negative entries share the default map; preserve its explicit columns.
-				restore := restoreItemID && reflect.ValueOf(properties).UnsafePointer() != reflect.ValueOf(d.defaultFieldValues).UnsafePointer()
+				var properties map[string]any
+				restore := restoreItemID
+				switch v := attrs.(type) {
+				case negativeCacheEntry:
+					// Negative entries share the default map; preserve its explicit columns.
+					properties = v.values
+					restore = false
+				case map[string]any:
+					properties = v
+				}
 				fields[item] = d.evaluateCandidate(user, item, properties, userFeatures, ctx, restore)
 				continue
 			}
@@ -177,7 +187,7 @@ func (d *ItemStateFilterFeatureStoreDao) Filter(user *User, items []*Item, ctx *
 						continue
 					}
 					if d.itmCache != nil {
-						d.itmCache.Put(key, d.defaultFieldValues)
+						d.itmCache.Put(key, negativeCacheEntry{values: d.defaultFieldValues})
 					}
 					for _, item := range itemMap[key] {
 						fieldMap[item] = d.evaluateCandidate(user, item, d.defaultFieldValues, userFeatures, ctx, false)
@@ -220,12 +230,6 @@ func (d *ItemStateFilterFeatureStoreDao) evaluateCandidate(user *User, item *Ite
 	return result && err == nil
 }
 
-func generateItemKeyData(userFeatures map[string]any, items []*Item, p *vm.Program) (map[string]string, error) {
-	m := make(map[string]string, len(items))
-	forEachItemKey(userFeatures, items, p, func(item *Item, key string) { m[string(item.Id)] = key })
-	return m, nil
-}
-
 func generateItemKeysByCandidate(userFeatures map[string]any, items []*Item, p *vm.Program) map[*Item]string {
 	if p == nil {
 		return nil
@@ -253,14 +257,4 @@ func forEachItemKey(userFeatures map[string]any, items []*Item, p *vm.Program, s
 			log.Error(fmt.Sprintf("module=ItemStateFilterDao\terror=output error(%v), output:%v ", err, output))
 		}
 	}
-}
-
-func getItemKeyData(itemIdMap map[string]string, item *Item) string {
-	if len(itemIdMap) == 0 {
-		return string(item.Id)
-	}
-	if data, ok := itemIdMap[string(item.Id)]; ok {
-		return data
-	}
-	return string(item.Id)
 }

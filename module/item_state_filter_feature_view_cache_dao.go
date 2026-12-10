@@ -79,15 +79,13 @@ func (d *ItemStateFilterFeatureViewCacheDao) Filter(user *User, items []*Item, c
 	joinId := cache.JoinId()
 
 	userFeatures := user.MakeUserFeatures2()
-	var itemIdGenMap map[string]string
-	if d.generateUserProgram != nil {
-		if m, err := generateItemKeyData(userFeatures, items, d.generateUserProgram); err == nil {
-			itemIdGenMap = m
-		}
-	}
+	itemKeys := generateItemKeysByCandidate(userFeatures, items, d.generateUserProgram)
 
 	for _, item := range items {
-		itemId := getItemKeyData(itemIdGenMap, item)
+		itemId := string(item.Id)
+		if key, ok := itemKeys[item]; ok {
+			itemId = key
+		}
 
 		properties, found := cache.Get(itemId)
 		if !found {

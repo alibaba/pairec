@@ -94,6 +94,64 @@ func TestFeatureStoreJoinColumnPrecedence(t *testing.T) {
 	}
 }
 
+func TestFeatureStoreInheritedNegativeCachePreservesDefaultItemID(t *testing.T) {
+	var calls atomic.Int32
+	view := &candidateFeatureView{read: func([]interface{}) ([]map[string]any, error) {
+		calls.Add(1)
+		return nil, nil
+	}}
+	client := candidateFSClient(view)
+	program, err := expr.Compile(`"shared"`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sharedCache := cache.New(cache.WithMaximumSize(20))
+	filter := NewFilterParamWithConfig([]recconf.FilterParamConfig{
+		{Operator: "expression", Value: `item.item_id == "shared"`},
+	})
+	oldDao := &ItemStateFilterFeatureStoreDao{
+		fsClient:            client,
+		table:               "view",
+		filterParam:         filter,
+		generateUserProgram: program,
+		itmCache:            sharedCache,
+		defaultFieldValues:  map[string]any{"item_id": "shared"},
+	}
+	newDao := &ItemStateFilterFeatureStoreDao{
+		fsClient:            client,
+		table:               "view",
+		filterParam:         filter,
+		generateUserProgram: program,
+		itmCache:            sharedCache,
+		defaultFieldValues:  map[string]any{"item_id": "shared"},
+	}
+
+	first := NewItem("candidate")
+	if got := oldDao.Filter(NewUser("u1"), []*Item{first}, context.NewRecommendContext()); len(got) != 1 || first.StringProperty("item_id") != "shared" {
+		t.Fatalf("oldDao got=%d item_id=%q", len(got), first.StringProperty("item_id"))
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("calls=%d want=1", calls.Load())
+	}
+
+	second := NewItem("candidate")
+	if got := newDao.Filter(NewUser("u1"), []*Item{second}, context.NewRecommendContext()); len(got) != 1 || second.StringProperty("item_id") != "shared" {
+		t.Fatalf("newDao inherited negative cache got=%d item_id=%q", len(got), second.StringProperty("item_id"))
+	}
+	if calls.Load() != 1 {
+		t.Fatalf("expected inherited cache hit, calls=%d want=1", calls.Load())
+	}
+
+	sharedCache.InvalidateAll()
+	third := NewItem("candidate")
+	if got := newDao.Filter(NewUser("u1"), []*Item{third}, context.NewRecommendContext()); len(got) != 1 || third.StringProperty("item_id") != "shared" {
+		t.Fatalf("newDao after cache expiry got=%d item_id=%q", len(got), third.StringProperty("item_id"))
+	}
+	if calls.Load() != 2 {
+		t.Fatalf("calls=%d want=2", calls.Load())
+	}
+}
+
 func candidatePair(id string, reverse bool) ([]*Item, *Item) {
 	high, low := NewItem(id), NewItem(id)
 	high.Score, high.RetrieveId = 0.8, "r1"

@@ -78,6 +78,9 @@ func (s *BoostScoreSort) doSort(sortData *SortData) error {
 		properties := item.GetCloneFeatures()
 		for _, condition := range s.conditions {
 			if flag, err := condition.filterParam.EvaluateByDomainWithItem(userProperties, properties, item); err == nil && flag {
+				if properties == nil {
+					properties = make(map[string]interface{}, 1)
+				}
 				properties["score"] = item.Score
 				result, err := condition.evaluableExpression.Evaluate(properties)
 				if err != nil {

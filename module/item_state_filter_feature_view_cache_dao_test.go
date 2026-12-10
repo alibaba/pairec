@@ -206,3 +206,48 @@ func TestItemStateFilterFeatureViewCacheDaoIsolatesFilterProperties(t *testing.T
 		})
 	}
 }
+
+func TestItemStateFilterFeatureViewCacheDaoSameIDDifferentGeneratedKeys(t *testing.T) {
+	prog, err := expr.Compile(`item.recall_name`, expr.AllowUndefinedVariables())
+	if err != nil {
+		t.Fatalf("compile expr failed: %v", err)
+	}
+	dao := &ItemStateFilterFeatureViewCacheDao{
+		cache: &fakeFeatureViewCache{
+			joinId: "item_id",
+			ready:  true,
+			data: map[string]map[string]any{
+				"r1": {"item_id": "r1", "status": 1},
+				"r2": {"item_id": "r2", "status": 0},
+			},
+		},
+		generateUserProgram: prog,
+		filterParam: NewFilterParamWithConfig([]recconf.FilterParamConfig{
+			{Name: "status", Domain: "item", Operator: "equal", Type: "int", Value: 1},
+		}),
+	}
+
+	for _, reverse := range []bool{false, true} {
+		t.Run(map[bool]string{false: "r1_then_r2", true: "r2_then_r1"}[reverse], func(t *testing.T) {
+			r1Item := NewItem("same")
+			r1Item.RetrieveId = "r1"
+			r2Item := NewItem("same")
+			r2Item.RetrieveId = "r2"
+			items := []*Item{r1Item, r2Item}
+			if reverse {
+				items = []*Item{r2Item, r1Item}
+			}
+
+			got := dao.Filter(NewUser("user-1"), items, recommendcontext.NewRecommendContext())
+			if len(got) != 1 || got[0] != r1Item {
+				t.Fatalf("expected only r1 candidate to pass, got %v", got)
+			}
+			if r1Item.GetProperty("status") != 1 || r1Item.StringProperty("item_id") != "same" {
+				t.Fatalf("unexpected r1 item properties: %v", r1Item.GetProperties())
+			}
+			if r2Item.GetProperty("status") != 0 || r2Item.StringProperty("item_id") != "same" {
+				t.Fatalf("unexpected r2 item properties: %v", r2Item.GetProperties())
+			}
+		})
+	}
+}
