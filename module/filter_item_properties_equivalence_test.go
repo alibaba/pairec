@@ -184,6 +184,10 @@ func TestItemExpressionPlanSelection(t *testing.T) {
 	}{
 		{`item.score > 0.5`, true, false},
 		{`"score" in item`, true, false},
+		{`item.item_id == "i1"`, true, false},
+		{`"item_id" in item`, true, false},
+		{`item.recall_name == "r1"`, true, false},
+		{`"recall_name" in item`, true, false},
 		{`item.ctr_score > 0.5`, false, false},
 		{`user.credit_score > 0.5`, false, false},
 		{`item[user.key] > 0.5`, false, true},
