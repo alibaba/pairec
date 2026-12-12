@@ -2,6 +2,7 @@ package feature_log
 
 import (
 	stdjson "encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -39,6 +40,37 @@ func TestFeatureStoreItemFeatures(t *testing.T) {
 	// Preserve explicit business properties without injecting item metadata.
 	item.AddProperty("score", "business_score")
 	assert.Equal(t, getFeatureStoreItemFeatures(item, "*")["score"], "business_score")
+}
+
+func TestFeatureStoreNilItemProperties(t *testing.T) {
+	for _, fromJSON := range []bool{false, true} {
+		t.Run(fmt.Sprintf("fromJSON=%t", fromJSON), func(t *testing.T) {
+			item := &module.Item{Id: "item1"}
+			if fromJSON {
+				if err := stdjson.Unmarshal([]byte(`{"id":"item1"}`), item); err != nil {
+					t.Fatal(err)
+				}
+			}
+			features := getFeatureStoreItemFeatures(item, "*")
+			if features == nil {
+				t.Fatal("FeatureStore item features must return a writable map")
+			}
+			assert.Equal(t, len(features), 0)
+			features["item_id"] = "item1"
+			assert.Equal(t, item.Properties == nil, true)
+
+			ctx := context.NewRecommendContext()
+			ctx.Param = featureLogTestParams{}
+			messages := getFeatureStoreLogData(module.NewUser("user1"), "", []*module.Item{item}, "*", true, ctx)
+			assert.Equal(t, len(messages), 1)
+			var records []map[string]interface{}
+			if err := stdjson.Unmarshal([]byte(messages[0]["items"].(string)), &records); err != nil {
+				t.Fatal(err)
+			}
+			assert.Equal(t, records, []map[string]interface{}{{"item_id": "item1", "position": "1"}})
+			assert.Equal(t, item.Properties == nil, true)
+		})
+	}
 }
 
 func TestFeatureStoreLogData(t *testing.T) {

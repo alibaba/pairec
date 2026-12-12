@@ -243,7 +243,10 @@ func getUserFeatures(user *module.User, userFields string) (result map[string]in
 // getFeatureStoreItemFeatures copies only selected properties without injecting item metadata.
 func getFeatureStoreItemFeatures(item *module.Item, itemFields string) map[string]interface{} {
 	if itemFields == "*" {
-		return item.GetCloneFeatures()
+		if result := item.GetCloneFeatures(); result != nil {
+			return result
+		}
+		return make(map[string]interface{})
 	}
 	result := make(map[string]interface{})
 	if itemFields != "" {
