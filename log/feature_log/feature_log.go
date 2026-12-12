@@ -206,7 +206,7 @@ func getFeatureStoreLogData(user *module.User, userFields string, items []*modul
 	if logItems {
 		itemRecords := make([]map[string]interface{}, 0, len(items))
 		for i, item := range items {
-			itemMap := getItemFeatures(item, itemFields)
+			itemMap := getFeatureStoreItemFeatures(item, itemFields)
 			itemMap["item_id"] = string(item.Id)
 			itemMap["position"] = strconv.Itoa(i + 1)
 			itemRecords = append(itemRecords, itemMap)
@@ -238,6 +238,23 @@ func getUserFeatures(user *module.User, userFields string) (result map[string]in
 		result[field] = user.GetProperty(field)
 	}
 	return
+}
+
+// getFeatureStoreItemFeatures copies only selected properties without injecting item metadata.
+func getFeatureStoreItemFeatures(item *module.Item, itemFields string) map[string]interface{} {
+	if itemFields == "*" {
+		if result := item.GetCloneFeatures(); result != nil {
+			return result
+		}
+		return make(map[string]interface{})
+	}
+	result := make(map[string]interface{})
+	if itemFields != "" {
+		for _, field := range strings.Split(itemFields, ",") {
+			result[field] = item.GetProperty(field)
+		}
+	}
+	return result
 }
 
 func getItemFeatures(item *module.Item, itemFields string) (result map[string]interface{}) {

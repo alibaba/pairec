@@ -116,6 +116,11 @@ type featureTrans struct {
 }
 
 func NewFeatureTrans(t, name, store string, source string, remove bool, normalizer, expression string) FeatureTrans {
+	if t == "restore_item_features" {
+		return &RestoreItemFeaturesTrans{
+			featureSource: source, featureStore: store, removeFeatureSource: remove,
+		}
+	}
 	return &featureTrans{
 		// featureType: t,
 		featureOp:           NewFeatureOp(t),
