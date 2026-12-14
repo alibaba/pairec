@@ -624,6 +624,7 @@ type UserRealtimeEmbeddingTriggerConfig struct {
 	DistinctParamValue string
 	UserFeatureConfs   []FeatureLoadConfig // get user features
 	Debug              bool
+	IgnoreModelVersion bool // ignore pass_through_data version/model_version from EAS response
 }
 
 type BeTriggerParam struct {

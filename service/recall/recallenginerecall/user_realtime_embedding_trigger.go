@@ -31,8 +31,9 @@ type UserRealtimeEmbeddingTrigger struct {
 		datahub                      *datahub.Datahub
 		featureConsistencyJobService *rank.FeatureConsistencyJobService
 	*/
-	useCacheFeatures bool
-	debug            bool
+	useCacheFeatures   bool
+	ignoreModelVersion bool
+	debug              bool
 }
 
 func NewUserRealtimeEmbeddingTrigger(config *recconf.UserRealtimeEmbeddingTriggerConfig) *UserRealtimeEmbeddingTrigger {
@@ -40,7 +41,8 @@ func NewUserRealtimeEmbeddingTrigger(config *recconf.UserRealtimeEmbeddingTrigge
 		recallAlgo:     config.RecallAlgo,
 		recallAlgoType: eas.Eas_Processor_EASYREC,
 		//embeddingNum:                 config.EmbeddingNum,
-		debug: config.Debug,
+		ignoreModelVersion: config.IgnoreModelVersion,
+		debug:              config.Debug,
 		//featureConsistencyJobService: new(rank.FeatureConsistencyJobService),
 	}
 	var features []*feature.Feature
@@ -114,10 +116,12 @@ func (t *UserRealtimeEmbeddingTrigger) GetTriggerKey(u *module.User, context *co
 			if embeddingReponse, ok := result[0].(*eas.TorchrecEmbeddingResponse); ok {
 				embeddings := embeddingReponse.GetEmbedding()
 				queries = embeddingReponse.GetEmbeddings()
-				passThroughData := embeddingReponse.GetPassThroughData()
-				version = strings.TrimSpace(passThroughData["version"])
-				if version == "" {
-					version = strings.TrimSpace(passThroughData["model_version"])
+				if !t.ignoreModelVersion {
+					passThroughData := embeddingReponse.GetPassThroughData()
+					version = strings.TrimSpace(passThroughData["version"])
+					if version == "" {
+						version = strings.TrimSpace(passThroughData["model_version"])
+					}
 				}
 				embeddingList := make([]string, 0, len(embeddings))
 				for _, embedding := range embeddings {
@@ -142,7 +146,7 @@ func (t *UserRealtimeEmbeddingTrigger) GetTriggerKey(u *module.User, context *co
 
 	}
 	if context.Debug {
-		plog.Info(fmt.Sprintf("requestId=%s\tmodule=UserRealtimeEmbeddingTrigger\tuserEmbedding=%s", context.RecommendId, userEmbedding))
+		plog.Info(fmt.Sprintf("requestId=%s\tmodule=UserRealtimeEmbeddingTrigger\tuserEmbedding=%s\tversion=%s", context.RecommendId, userEmbedding, version))
 		if queries != nil {
 			plog.Info(fmt.Sprintf("requestId=%s\tmodule=UserRealtimeEmbeddingTrigger\tqueries=%v", context.RecommendId, queries))
 		}
