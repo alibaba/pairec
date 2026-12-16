@@ -176,7 +176,7 @@ func (conf SceneSortConfig) Requirements() Requirements {
 			continue
 		}
 
-		requirements.Add(FilterConfig{}.ModuleType(), name)
+		requirements.Add(SortConfig{}.ModuleType(), name)
 	}
 
 	return requirements
