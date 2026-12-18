@@ -55,6 +55,10 @@ var serviceName string
 // candidate superset.
 var sampleConsistencyFinalRequest = true
 
+var backflowFeatureConsistencyData = func(data *model.FeatureConsistencyBackflowData) (any, error) {
+	return abtest.GetExperimentClient().BackflowFeatureConsistencyCheckJobData(data)
+}
+
 func init() {
 	serviceName = os.Getenv("SERVICE_NAME")
 
@@ -355,13 +359,7 @@ func (r *FeatureConsistencyJobService) LogRankResult(user *module.User, items []
 // LogRankResultWithSkipJobs reuses only the skip jobs selected by this scoring call.
 func (r *FeatureConsistencyJobService) LogRankResultWithSkipJobs(user *module.User, items []*module.Item, context *context.RecommendContext, skipJobs map[string]*model.FeatureConsistencyJob) {
 	if abtest.GetExperimentClient() != nil {
-		for _, job := range skipJobs {
-			if job.ModelType == "rank_sample" {
-				continue
-			}
-			log.Info(fmt.Sprintf("requestId=%s\tevent=logRankResultSkipFeatureReply\tname=%s", context.RecommendId, job.JobName))
-			r.logRankResultToPaiConfigServer(user, items, context, job)
-		}
+		r.logSkipFeatureReplyJobs(user, items, context, skipJobs)
 
 		scene := context.Param.GetParameter("scene").(string)
 		jobs := abtest.GetExperimentClient().GetSceneParams(scene).GetFeatureConsistencyJobs()
@@ -372,9 +370,22 @@ func (r *FeatureConsistencyJobService) LogRankResultWithSkipJobs(user *module.Us
 
 			if r.checkFeatureConsistencyJobForRunning(job, user, items, context) {
 				log.Info(fmt.Sprintf("requestId=%s\tevent=logRankResult\tname=%s", context.RecommendId, job.JobName))
-				r.logRankResultToPaiConfigServer(user, items, context, job)
+				r.logRankResultToPaiConfigServer(user, items, context, job, "")
 			}
 		}
+	}
+}
+
+// logSkipFeatureReplyJobs backflows the online-side data of the selected skip jobs.
+// The algo name must travel in user features: skip mode has no relay reply, and the
+// server parses the algo name from the backflow record's _algo_ field.
+func (r *FeatureConsistencyJobService) logSkipFeatureReplyJobs(user *module.User, items []*module.Item, context *context.RecommendContext, skipJobs map[string]*model.FeatureConsistencyJob) {
+	for algoName, job := range skipJobs {
+		if job.ModelType == "rank_sample" {
+			continue
+		}
+		log.Info(fmt.Sprintf("requestId=%s\tevent=logRankResultSkipFeatureReply\tname=%s", context.RecommendId, job.JobName))
+		r.logRankResultToPaiConfigServer(user, items, context, job, algoName)
 	}
 }
 
@@ -451,7 +462,7 @@ func (r *FeatureConsistencyJobService) logSampleJobs(user *module.User, items []
 
 		if r.checkFeatureConsistencyJobForRunning(job, user, items, context) {
 			log.Info(fmt.Sprintf("requestId=%s\tevent=LogSampleResult\tname=%s", context.RecommendId, job.JobName))
-			r.logRankResultToPaiConfigServer(user, items, context, job)
+			r.logRankResultToPaiConfigServer(user, items, context, job, "")
 		}
 	}
 }
@@ -560,10 +571,17 @@ func (r *FeatureConsistencyJobService) findRankConfig(scene string, context *con
 	return rankConfig
 }
 
-func (r *FeatureConsistencyJobService) logRankResultToPaiConfigServer(user *module.User, items []*module.Item, context *context.RecommendContext, job *model.FeatureConsistencyJob) {
+func (r *FeatureConsistencyJobService) logRankResultToPaiConfigServer(user *module.User, items []*module.Item, context *context.RecommendContext, job *model.FeatureConsistencyJob, algoName string) {
 	var json = jsoniter.ConfigCompatibleWithStandardLibrary
 
-	userFeatures := utils.ConvertFeatures(user.MakeUserFeatures2())
+	userProperties := user.MakeUserFeatures2()
+	if algoName != "" {
+		if userProperties == nil {
+			userProperties = make(map[string]interface{})
+		}
+		userProperties["_algo_"] = algoName
+	}
+	userFeatures := utils.ConvertFeatures(userProperties)
 	userData, _ := json.Marshal(userFeatures)
 	userDataStr := utils.Byte2string(userData)
 	scene := context.Param.GetParameter("scene").(string)
@@ -591,7 +609,7 @@ func (r *FeatureConsistencyJobService) logRankResultToPaiConfigServer(user *modu
 		itemIds = append(itemIds, itemId)
 		j, _ := json.Marshal(utils.ConvertFeatures(item.GetCloneFeatures()))
 		itemFeatures = append(itemFeatures, string(j))
-		j, _ = json.Marshal(item.GetAlgoScores())
+		j, _ = json.Marshal(item.CloneAlgoScores())
 		itemScores = append(itemScores, string(j))
 
 		if i%50 == 0 {
@@ -602,7 +620,7 @@ func (r *FeatureConsistencyJobService) logRankResultToPaiConfigServer(user *modu
 			j, _ = json.Marshal(itemScores)
 			backflowData.Scores = string(j)
 
-			resp, err := abtest.GetExperimentClient().BackflowFeatureConsistencyCheckJobData(&backflowData)
+			resp, err := backflowFeatureConsistencyData(&backflowData)
 			if err != nil {
 				log.Error(fmt.Sprintf("requestId=%s\tevent=logRankResultToPaiConfigServer\tresponse=%v\terror=%v", context.RecommendId, resp, err))
 				continue
@@ -622,7 +640,7 @@ func (r *FeatureConsistencyJobService) logRankResultToPaiConfigServer(user *modu
 		backflowData.ItemFeatures = string(j)
 		j, _ = json.Marshal(itemScores)
 		backflowData.Scores = string(j)
-		resp, err := abtest.GetExperimentClient().BackflowFeatureConsistencyCheckJobData(&backflowData)
+		resp, err := backflowFeatureConsistencyData(&backflowData)
 		if err != nil {
 			log.Error(fmt.Sprintf("requestId=%s\tevent=logRankResultToPaiConfigServer\tresponse=%v\terror=%v", context.RecommendId, resp, err))
 			return

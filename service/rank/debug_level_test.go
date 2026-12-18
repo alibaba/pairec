@@ -1,7 +1,9 @@
 package rank
 
 import (
+	"encoding/json"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -183,6 +185,98 @@ func TestSkipRankSampleScoringModeDoesNotBackflow(t *testing.T) {
 	if got := user.MakeUserFeatures2()["_algo_"]; got != nil {
 		t.Fatalf("skip sample reached the legacy backflow path: _algo_=%v", got)
 	}
+}
+
+func TestSkipBackflowCarriesAlgoName(t *testing.T) {
+	previousBackflow := backflowFeatureConsistencyData
+	t.Cleanup(func() { backflowFeatureConsistencyData = previousBackflow })
+
+	records := make(map[string]model.FeatureConsistencyBackflowData)
+	backflowFeatureConsistencyData = func(data *model.FeatureConsistencyBackflowData) (any, error) {
+		records[data.FeatureConsistencyCheckJobConfigId] = *data
+		return nil, nil
+	}
+
+	ctx := &context.RecommendContext{
+		RecommendId: "req-1",
+		Param:       consistencyTestParams{"scene": "feed"},
+	}
+	service := &FeatureConsistencyJobService{}
+
+	user := module.NewUser("user")
+	user.AddProperty("uid", "user-1")
+	items := []*module.Item{module.NewItem("item-1")}
+
+	sample := consistencyTestJob(3, "sample_model")
+	sample.ModelType = "rank_sample"
+	service.logSkipFeatureReplyJobs(user, items, ctx, map[string]*model.FeatureConsistencyJob{
+		"fine_a": consistencyTestJob(1, "model_a"),
+		"fine_b": consistencyTestJob(2, "model_b"),
+		"sample": sample,
+	})
+
+	if len(records) != 2 {
+		t.Fatalf("backflow records count = %d, want 2 (rank_sample must not backflow): %+v", len(records), records)
+	}
+	if got := user.MakeUserFeatures2()["_algo_"]; got != nil {
+		t.Fatalf("shared user must not be mutated with _algo_: %v", got)
+	}
+
+	for jobID, wantAlgo := range map[string]string{"1": "fine_a", "2": "fine_b"} {
+		rec, ok := records[jobID]
+		if !ok {
+			t.Fatalf("missing backflow record for job %s", jobID)
+		}
+		var userFeatures map[string]struct {
+			Type  string `json:"type"`
+			Value any    `json:"value"`
+		}
+		if err := json.Unmarshal([]byte(rec.UserFeatures), &userFeatures); err != nil {
+			t.Fatalf("unmarshal UserFeatures for job %s failed: %v", jobID, err)
+		}
+		if got := userFeatures["_algo_"]; got.Type != "string" || got.Value != wantAlgo {
+			t.Fatalf("job %s backflow _algo_ = %+v, want {Type:string Value:%s}", jobID, got, wantAlgo)
+		}
+		if got := userFeatures["uid"]; got.Type != "string" || got.Value != "user-1" {
+			t.Fatalf("job %s backflow uid = %+v, want {Type:string Value:user-1}", jobID, got)
+		}
+	}
+}
+
+func TestSkipBackflowClonesAlgoScoresConcurrently(t *testing.T) {
+	previousBackflow := backflowFeatureConsistencyData
+	t.Cleanup(func() { backflowFeatureConsistencyData = previousBackflow })
+	backflowFeatureConsistencyData = func(data *model.FeatureConsistencyBackflowData) (any, error) {
+		return nil, nil
+	}
+
+	ctx := &context.RecommendContext{
+		RecommendId: "req-concurrent",
+		Param:       consistencyTestParams{"scene": "feed"},
+	}
+	service := &FeatureConsistencyJobService{}
+	user := module.NewUser("user")
+	item := module.NewItem("item-1")
+	item.AddAlgoScore("ctr", 0.5)
+	items := []*module.Item{item}
+	skipJobs := map[string]*model.FeatureConsistencyJob{"fine": consistencyTestJob(1, "model")}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			service.logSkipFeatureReplyJobs(user, items, ctx, skipJobs)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			item.AddAlgoScore("dpp_relevance_score", float64(i))
+			item.IncrAlgoScore("__delta_rank__", 0.1)
+		}
+	}()
+	wg.Wait()
 }
 
 type consistencyTestParams map[string]any
