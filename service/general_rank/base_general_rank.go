@@ -7,6 +7,7 @@ import (
 
 	"github.com/alibaba/pairec/v2/algorithm"
 	"github.com/alibaba/pairec/v2/algorithm/eas"
+	"github.com/alibaba/pairec/v2/algorithm/eas/easyrec"
 	"github.com/alibaba/pairec/v2/algorithm/response"
 	"github.com/alibaba/pairec/v2/context"
 	"github.com/alibaba/pairec/v2/log"
@@ -16,6 +17,7 @@ import (
 	"github.com/alibaba/pairec/v2/service/rank"
 	"github.com/alibaba/pairec/v2/utils"
 	"github.com/alibaba/pairec/v2/utils/ast"
+	"github.com/aliyun/aliyun-pairec-config-go-sdk/v2/model"
 )
 
 type BaseGeneralRank struct {
@@ -158,6 +160,18 @@ func (r *BaseGeneralRank) doRankWithAlgo(user *module.User, items []*module.Item
 		return items
 	}
 
+	var skipJobs map[string]*model.FeatureConsistencyJob
+	var skipMetaByAlgo map[string]map[string]string
+	if r.rankConfig.Processor == eas.Eas_Processor_EASYREC {
+		skipJobs = rank.MatchSkipFeatureReplyJob(user, context, r.rankConfig.RankAlgoList)
+		if len(skipJobs) > 0 {
+			skipMetaByAlgo = make(map[string]map[string]string, len(skipJobs))
+			for algo, job := range skipJobs {
+				skipMetaByAlgo[algo] = rank.SkipFeatureReplyMeta(user, context, job)
+			}
+		}
+	}
+
 	requestCh := make(chan rank.IAlgoData, len(algoDataList))
 	responseCh := make(chan rank.IAlgoData, len(algoDataList))
 	defer close(requestCh)
@@ -179,7 +193,13 @@ func (r *BaseGeneralRank) doRankWithAlgo(user *module.User, items []*module.Item
 				wg.Add(1)
 				go func(algo string) {
 					defer wg.Done()
-					algoResponses, err := algorithm.Run(algo, algoData.GetFeatures())
+					runFeatures := algoData.GetFeatures()
+					if meta, ok := skipMetaByAlgo[algo]; ok {
+						if pbReq, ok := runFeatures.(*easyrec.PBRequest); ok {
+							runFeatures = rank.CloneEasyrecRequestWithDebug(pbReq, rank.FeatureConsistencySkipReplyDebugLevel, meta)
+						}
+					}
+					algoResponses, err := algorithm.Run(algo, runFeatures)
 					if err != nil {
 						log.Error(fmt.Sprintf("requestId=%s\terror=run algorithm error(%v)", context.RecommendId, err))
 						algoData.SetError(err)
@@ -231,7 +251,7 @@ func (r *BaseGeneralRank) doRankWithAlgo(user *module.User, items []*module.Item
 		fmt.Println("general rank", items[0])
 	}
 
-	go r.featureConsistencyJobService.LogRankResult(user, items, context)
+	go r.featureConsistencyJobService.LogRankResultWithSkipJobs(user, items, context, skipJobs)
 	log.Info(fmt.Sprintf("requestId=%s\tmodule=GeneralRankWithAlgo\tcount=%d\tcost=%d", context.RecommendId, len(items), utils.CostTime(start)))
 	return items
 }

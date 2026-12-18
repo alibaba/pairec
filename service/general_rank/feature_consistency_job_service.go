@@ -25,12 +25,27 @@ type FeatureConsistencyJobService struct {
 }
 
 func (r *FeatureConsistencyJobService) LogRankResult(user *module.User, items []*module.Item, context *context.RecommendContext) {
+	r.LogRankResultWithSkipJobs(user, items, context, nil)
+}
 
+// LogRankResultWithSkipJobs reuses only the skip jobs selected by this scoring call.
+func (r *FeatureConsistencyJobService) LogRankResultWithSkipJobs(user *module.User, items []*module.Item, context *context.RecommendContext, skipJobs map[string]*model.FeatureConsistencyJob) {
 	if abtest.GetExperimentClient() != nil {
+		for _, job := range skipJobs {
+			if job.ModelType == "rank_sample" {
+				continue
+			}
+			log.Info(fmt.Sprintf("requestId=%s\tevent=logRankResultSkipFeatureReply\tname=%s", context.RecommendId, job.JobName))
+			r.logRankResultToPaiConfigServer(user, items, context, job)
+		}
+
 		scene := context.Param.GetParameter("scene").(string)
 		jobs := abtest.GetExperimentClient().GetSceneParams(scene).GetFeatureConsistencyJobs()
-
 		for _, job := range jobs {
+			if job.SkipFeatureReply {
+				continue
+			}
+
 			if r.checkFeatureConsistencyJobForRunning(job, user, items, context) {
 				log.Info(fmt.Sprintf("requestId=%s\tevent=logRankResult\tname=%s", context.RecommendId, job.JobName))
 				r.logRankResultToPaiConfigServer(user, items, context, job)
