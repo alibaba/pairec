@@ -17,6 +17,7 @@ import (
 	"github.com/alibaba/pairec/v2/recconf"
 	"github.com/alibaba/pairec/v2/utils"
 	"github.com/alibaba/pairec/v2/utils/ast"
+	"github.com/aliyun/aliyun-pairec-config-go-sdk/v2/model"
 )
 
 var rankService *RankService
@@ -183,21 +184,6 @@ func (r *RankService) Rank(user *module.User, items []*module.Item, context *con
 		userFeatures = user.MakeUserFeatures()
 	}
 
-	// Resolve the skip_feature_reply consistency jobs once, before building the
-	// scoring requests. Each matched algo carries debug_level=103 on the request the
-	// scoring fan-out already sends, so the model service writes OSS CSV during this
-	// same scoring call, collapsing the original scoring + /api/feature_reply two EAS
-	// calls into one without adding any request.
-	var skipMetaByAlgo map[string]map[string]string
-	if rankConfig.Processor == eas.Eas_Processor_EASYREC {
-		if skipJobs := MatchSkipFeatureReplyJob(user, context, rankConfig.RankAlgoList); len(skipJobs) > 0 {
-			skipMetaByAlgo = make(map[string]map[string]string, len(skipJobs))
-			for algo, job := range skipJobs {
-				skipMetaByAlgo[algo] = SkipFeatureReplyMeta(user, context, job)
-			}
-		}
-	}
-
 	var filter bool
 	for _, item := range rankItems {
 		filter = false
@@ -268,6 +254,19 @@ func (r *RankService) Rank(user *module.User, items []*module.Item, context *con
 		}
 		return
 	}
+
+	var skipJobs map[string]*model.FeatureConsistencyJob
+	var skipMetaByAlgo map[string]map[string]string
+	if rankConfig.Processor == eas.Eas_Processor_EASYREC {
+		skipJobs = MatchSkipFeatureReplyJob(user, context, rankConfig.RankAlgoList)
+		if len(skipJobs) > 0 {
+			skipMetaByAlgo = make(map[string]map[string]string, len(skipJobs))
+			for algo, job := range skipJobs {
+				skipMetaByAlgo[algo] = SkipFeatureReplyMeta(user, context, job)
+			}
+		}
+	}
+
 	requestCh := make(chan IAlgoData, len(algoDataList))
 	responseCh := make(chan IAlgoData, len(algoDataList))
 	defer close(requestCh)
@@ -390,6 +389,6 @@ func (r *RankService) Rank(user *module.User, items []*module.Item, context *con
 		rankWG.Wait()
 	}
 
-	go r.featureConsistencyJobService.LogRankResult(user, items, context)
+	go r.featureConsistencyJobService.LogRankResultWithSkipJobs(user, items, context, skipJobs)
 	log.Info(fmt.Sprintf("requestId=%s\tmodule=rank\tcost=%d", context.RecommendId, utils.CostTime(start)))
 }

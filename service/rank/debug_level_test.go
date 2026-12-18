@@ -3,9 +3,15 @@ package rank
 import (
 	"math"
 	"testing"
+	"time"
 
+	"github.com/alibaba/pairec/v2/algorithm/eas"
 	"github.com/alibaba/pairec/v2/algorithm/eas/easyrec"
+	"github.com/alibaba/pairec/v2/context"
 	"github.com/alibaba/pairec/v2/module"
+	"github.com/alibaba/pairec/v2/recconf"
+	"github.com/aliyun/aliyun-pairec-config-go-sdk/v2/common"
+	"github.com/aliyun/aliyun-pairec-config-go-sdk/v2/model"
 )
 
 func TestResolveDebugLevel(t *testing.T) {
@@ -83,4 +89,114 @@ func TestEasyrecAlgoDataGeneratorDebugLevel(t *testing.T) {
 			t.Fatalf("debug_level = %d, want %d", request.DebugLevel, DefaultDebugLevel)
 		}
 	})
+}
+
+func TestSkipFeatureReplyJobsAreLocalAndPreserveDebug(t *testing.T) {
+	ctx := context.NewRecommendContext()
+	ctx.Config = &recconf.RecommendConfig{AlgoConfs: []recconf.AlgoConfig{
+		consistencyTestAlgo("coarse", "coarse_model"), consistencyTestAlgo("fine", "fine_model"),
+	}}
+	coarseJob := consistencyTestJob(1, "coarse_model")
+	fineJob := consistencyTestJob(2, "fine_model")
+	jobs := []*model.FeatureConsistencyJob{coarseJob, fineJob}
+
+	coarse := matchSkipFeatureReplyJobs(ctx, "feed", []string{"coarse"}, jobs)
+	miss := matchSkipFeatureReplyJobs(ctx, "feed", []string{"not_configured"}, jobs)
+	fine := matchSkipFeatureReplyJobs(ctx, "feed", []string{"fine"}, jobs)
+	if len(coarse) != 1 || coarse["coarse"] != coarseJob || len(miss) != 0 || len(fine) != 1 || fine["fine"] != fineJob {
+		t.Fatalf("unexpected scoring decisions: coarse=%v miss=%v fine=%v", coarse, miss, fine)
+	}
+	if got := ctx.GetContextParam("_fcj_skip_job_id_"); got != nil {
+		t.Fatalf("scoring mutated the shared context: %v", got)
+	}
+
+	ctx.Debug = true
+	if got := matchSkipFeatureReplyJobs(ctx, "feed", []string{"fine"}, jobs); len(got) != 0 {
+		t.Fatalf("100%% consistency sampling must not override request debug: %v", got)
+	}
+}
+
+func TestFindSampleRankAlgoUsesEffectiveStageConfigs(t *testing.T) {
+	const scene = "feed"
+	fine := recconf.RankConfig{Processor: eas.Eas_Processor_EASYREC, RankAlgoList: []string{"fine"}, ItemFeatures: []string{"fine_feature"}}
+	coarse := recconf.RankConfig{Processor: eas.Eas_Processor_EASYREC, RankAlgoList: []string{"coarse"}, ItemFeatures: []string{"coarse_feature"}}
+	cfg := &recconf.RecommendConfig{
+		AlgoConfs: []recconf.AlgoConfig{
+			consistencyTestAlgo("inactive_alias", "model"), consistencyTestAlgo("coarse", "model"),
+			consistencyTestAlgo("fine", "model"), consistencyTestAlgo("inactive", "other_model"),
+		},
+		RankConf:         map[string]recconf.RankConfig{scene: fine},
+		GeneralRankConfs: map[string]recconf.GeneralRankConfig{scene: {RankConf: coarse}},
+	}
+	previous := recconf.Config
+	t.Cleanup(func() { recconf.Config = previous })
+	recconf.Config = cfg
+	r := &FeatureConsistencyJobService{}
+
+	for _, tc := range []struct {
+		name, service, wantAlgo, wantFeature string
+		params                               map[string]any
+	}{
+		{name: "prefer effective fine alias", service: "model", wantAlgo: "fine", wantFeature: "fine_feature"},
+		{name: "fallback only to active coarse alias", service: "model", wantAlgo: "coarse", wantFeature: "coarse_feature", params: map[string]any{"rankconf": recconf.RankConfig{}}},
+		{name: "ignore globally configured model", service: "other_model"},
+		{name: "AB disables both stages", service: "model", params: map[string]any{"rankconf": recconf.RankConfig{}, "generalRankConf": recconf.GeneralRankConfig{}}},
+		{name: "AB enables another model", service: "other_model", wantAlgo: "inactive", wantFeature: "ab_feature", params: map[string]any{
+			"rankconf": recconf.RankConfig{Processor: eas.Eas_Processor_EASYREC, RankAlgoList: []string{"inactive"}, ItemFeatures: []string{"ab_feature"}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := &context.RecommendContext{Config: cfg, ExperimentResult: model.NewExperimentResult(scene, nil)}
+			for key, value := range tc.params {
+				ctx.ExperimentResult.GetExperimentParams().AddParam(key, value)
+			}
+			algo, rankConf := r.findSampleRankAlgo(scene, ctx, &model.FeatureConsistencyJob{EasModelServiceName: tc.service})
+			if algo != tc.wantAlgo {
+				t.Fatalf("matched algo %q, want %q", algo, tc.wantAlgo)
+			}
+			if tc.wantFeature != "" && (len(rankConf.ItemFeatures) != 1 || rankConf.ItemFeatures[0] != tc.wantFeature) {
+				t.Fatalf("matched item features %v, want [%q]", rankConf.ItemFeatures, tc.wantFeature)
+			}
+		})
+	}
+}
+
+func TestSkipRankSampleScoringModeDoesNotBackflow(t *testing.T) {
+	const scene = "feed"
+	cfg := &recconf.RecommendConfig{
+		AlgoConfs: []recconf.AlgoConfig{consistencyTestAlgo("fine", "model")},
+		RankConf:  map[string]recconf.RankConfig{scene: {Processor: eas.Eas_Processor_EASYREC, RankAlgoList: []string{"fine"}}},
+	}
+	previous, previousMode := recconf.Config, sampleConsistencyFinalRequest
+	t.Cleanup(func() { recconf.Config, sampleConsistencyFinalRequest = previous, previousMode })
+	recconf.Config, sampleConsistencyFinalRequest = cfg, false
+	ctx := &context.RecommendContext{Config: cfg, Param: consistencyTestParams{"scene": scene}}
+	job := consistencyTestJob(1, "model")
+	job.ModelType = "rank_sample"
+	jobs := []*model.FeatureConsistencyJob{job}
+	user := module.NewUser("user")
+	if got := matchSkipFeatureReplyJobs(ctx, scene, []string{"fine"}, jobs); got["fine"] != job {
+		t.Fatalf("scoring should still select the sample dump: %v", got)
+	}
+
+	(&FeatureConsistencyJobService{}).logSampleJobs(user, nil, ctx, jobs)
+	if got := user.MakeUserFeatures2()["_algo_"]; got != nil {
+		t.Fatalf("skip sample reached the legacy backflow path: _algo_=%v", got)
+	}
+}
+
+type consistencyTestParams map[string]any
+
+func (p consistencyTestParams) GetParameter(name string) any { return p[name] }
+
+func consistencyTestAlgo(name, service string) recconf.AlgoConfig {
+	return recconf.AlgoConfig{Name: name, EasConf: recconf.EasConfig{Url: "https://example.test/api/predict/" + service}}
+}
+
+func consistencyTestJob(id int, service string) *model.FeatureConsistencyJob {
+	now := time.Now().Unix()
+	return &model.FeatureConsistencyJob{
+		JobId: id, StartTime: now - 60, EndTime: now + 60, Status: common.Feature_Consistency_Job_State_RUNNING,
+		SampleRate: 100, SkipFeatureReply: true, EasModelServiceName: service,
+	}
 }

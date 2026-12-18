@@ -44,11 +44,6 @@ const (
 // must stay aligned with the model service and the overall consistency scheme.
 const FeatureConsistencySkipReplyDebugLevel = 103
 
-// featureConsistencySkipJobIdKey is the recommend context param key used to carry
-// the set of sampled skip_feature_reply job ids (map[int]bool) from the synchronous
-// scoring path to the asynchronous backflow path, so both share one sampling decision.
-const featureConsistencySkipJobIdKey = "_fcj_skip_job_id_"
-
 var serviceName string
 
 // sampleConsistencyFinalRequest controls how a skip_feature_reply rank_sample job
@@ -153,8 +148,7 @@ func (r *FeatureConsistencyJobService) checkRecallFeatureConsistencyJobForRunnin
 // at exactly its own SampleRate, never conditioned on another job's sampling outcome.
 // Jobs targeting different algos never compete; only jobs sharing the same algo contend
 // for that algo's single request slot (and single task_id), resolved by one weighted
-// draw. Sampling happens here exactly once; the matched job ids are stored in the
-// recommend context so the async backflow path reuses the same decision.
+// draw. The caller passes these jobs directly to its async backflow handler.
 func MatchSkipFeatureReplyJob(user *module.User, ctx *context.RecommendContext, rankAlgoNames []string) map[string]*model.FeatureConsistencyJob {
 	client := abtest.GetExperimentClient()
 	if client == nil || ctx == nil || user == nil {
@@ -164,7 +158,14 @@ func MatchSkipFeatureReplyJob(user *module.User, ctx *context.RecommendContext, 
 	if scene == "" {
 		return nil
 	}
-	jobs := client.GetSceneParams(scene).GetFeatureConsistencyJobs()
+	return matchSkipFeatureReplyJobs(ctx, scene, rankAlgoNames, client.GetSceneParams(scene).GetFeatureConsistencyJobs())
+}
+
+func matchSkipFeatureReplyJobs(ctx *context.RecommendContext, scene string, rankAlgoNames []string, jobs []*model.FeatureConsistencyJob) map[string]*model.FeatureConsistencyJob {
+	if ctx.Debug || len(rankAlgoNames) == 0 {
+		return nil
+	}
+
 	currTime := time.Now().Unix()
 
 	// Group the structurally-matched jobs by the algo they target, keeping first-seen
@@ -197,18 +198,15 @@ func MatchSkipFeatureReplyJob(user *module.User, ctx *context.RecommendContext, 
 		jobsByAlgo[algoName] = append(jobsByAlgo[algoName], job)
 	}
 
-	matched := make(map[string]*model.FeatureConsistencyJob)
-	hitJobIds := make(map[int]bool)
+	var matched map[string]*model.FeatureConsistencyJob
 	for _, algoName := range algoOrder {
 		if job := sampleSkipJobGroup(ctx, scene, algoName, jobsByAlgo[algoName]); job != nil {
+			if matched == nil {
+				matched = make(map[string]*model.FeatureConsistencyJob)
+			}
 			matched[algoName] = job
-			hitJobIds[job.JobId] = true
 		}
 	}
-	if len(hitJobIds) == 0 {
-		return nil
-	}
-	ctx.AddContextParam(featureConsistencySkipJobIdKey, hitJobIds)
 	return matched
 }
 
@@ -350,39 +348,25 @@ func CloneEasyrecRequestWithDebug(req *easyrec.PBRequest, level int, meta map[st
 	return clone
 }
 
-// SkipFeatureReplyJobHit reports whether the given job was the one sampled in the
-// synchronous scoring path, so the async backflow reuses the same decision instead
-// of re-sampling. It is exported for reuse by the general_rank package.
-func SkipFeatureReplyJobHit(ctx *context.RecommendContext, jobId int) bool {
-	if ctx == nil {
-		return false
-	}
-	if hitJobIds, ok := ctx.GetContextParam(featureConsistencySkipJobIdKey).(map[int]bool); ok {
-		return hitJobIds[jobId]
-	}
-	return false
+func (r *FeatureConsistencyJobService) LogRankResult(user *module.User, items []*module.Item, context *context.RecommendContext) {
+	r.LogRankResultWithSkipJobs(user, items, context, nil)
 }
 
-func (r *FeatureConsistencyJobService) LogRankResult(user *module.User, items []*module.Item, context *context.RecommendContext) {
-
+// LogRankResultWithSkipJobs reuses only the skip jobs selected by this scoring call.
+func (r *FeatureConsistencyJobService) LogRankResultWithSkipJobs(user *module.User, items []*module.Item, context *context.RecommendContext, skipJobs map[string]*model.FeatureConsistencyJob) {
 	if abtest.GetExperimentClient() != nil {
-		scene := context.Param.GetParameter("scene").(string)
-		jobs := abtest.GetExperimentClient().GetSceneParams(scene).GetFeatureConsistencyJobs()
-
-		for _, job := range jobs {
+		for _, job := range skipJobs {
 			if job.ModelType == "rank_sample" {
 				continue
 			}
+			log.Info(fmt.Sprintf("requestId=%s\tevent=logRankResultSkipFeatureReply\tname=%s", context.RecommendId, job.JobName))
+			r.logRankResultToPaiConfigServer(user, items, context, job)
+		}
 
-			if job.SkipFeatureReply {
-				// The online scoring request already carried debug_level=103, so the
-				// model service writes OSS CSV directly. Reuse the sampling decision
-				// made in the scoring path instead of re-sampling, and only backflow
-				// the online-side data. No /api/feature_reply relay, no replay log sync.
-				if SkipFeatureReplyJobHit(context, job.JobId) {
-					log.Info(fmt.Sprintf("requestId=%s\tevent=logRankResultSkipFeatureReply\tname=%s", context.RecommendId, job.JobName))
-					r.logRankResultToPaiConfigServer(user, items, context, job)
-				}
+		scene := context.Param.GetParameter("scene").(string)
+		jobs := abtest.GetExperimentClient().GetSceneParams(scene).GetFeatureConsistencyJobs()
+		for _, job := range jobs {
+			if job.ModelType == "rank_sample" || job.SkipFeatureReply {
 				continue
 			}
 
@@ -445,24 +429,29 @@ func (r *FeatureConsistencyJobService) checkFeatureConsistencyJobForRunning(job 
 }
 
 func (r *FeatureConsistencyJobService) LogSampleResult(user *module.User, items []*module.Item, context *context.RecommendContext) {
-	if abtest.GetExperimentClient() != nil {
+	if client := abtest.GetExperimentClient(); client != nil {
 		scene := context.Param.GetParameter("scene").(string)
-		jobs := abtest.GetExperimentClient().GetSceneParams(scene).GetFeatureConsistencyJobs()
+		r.logSampleJobs(user, items, context, client.GetSceneParams(scene).GetFeatureConsistencyJobs())
+	}
+}
 
-		for _, job := range jobs {
-			if job.ModelType != "rank_sample" {
-				continue
-			}
+func (r *FeatureConsistencyJobService) logSampleJobs(user *module.User, items []*module.Item, context *context.RecommendContext, jobs []*model.FeatureConsistencyJob) {
+	for _, job := range jobs {
+		if job.ModelType != "rank_sample" {
+			continue
+		}
 
-			if job.SkipFeatureReply && sampleConsistencyFinalRequest {
+		if job.SkipFeatureReply {
+			if sampleConsistencyFinalRequest && !context.Debug {
 				r.logSampleResultFinalRequest(user, items, context, job)
-				continue
 			}
+			// In scoring-decoration mode the CSV is already handled by scoring.
+			continue
+		}
 
-			if r.checkFeatureConsistencyJobForRunning(job, user, items, context) {
-				log.Info(fmt.Sprintf("requestId=%s\tevent=LogSampleResult\tname=%s", context.RecommendId, job.JobName))
-				r.logRankResultToPaiConfigServer(user, items, context, job)
-			}
+		if r.checkFeatureConsistencyJobForRunning(job, user, items, context) {
+			log.Info(fmt.Sprintf("requestId=%s\tevent=LogSampleResult\tname=%s", context.RecommendId, job.JobName))
+			r.logRankResultToPaiConfigServer(user, items, context, job)
 		}
 	}
 }
@@ -485,21 +474,9 @@ func (r *FeatureConsistencyJobService) logSampleResultFinalRequest(user *module.
 	if context.Config == nil {
 		return
 	}
-	algoNames := make([]string, 0, len(context.Config.AlgoConfs))
-	for _, algoConfig := range context.Config.AlgoConfs {
-		algoNames = append(algoNames, algoConfig.Name)
-	}
-	algoName := matchEasModelAlgoName(job, context, algoNames)
-	if algoName == "" {
-		return
-	}
-	if !sampleHit(job.SampleRate) {
-		return
-	}
-
 	scene, _ := context.GetParameter("scene").(string)
-	rankConfig := r.findRankConfigByAlgo(scene, context, algoName)
-	if rankConfig.Processor != eas.Eas_Processor_EASYREC {
+	algoName, rankConfig := r.findSampleRankAlgo(scene, context, job)
+	if algoName == "" || !sampleHit(job.SampleRate) {
 		return
 	}
 
@@ -524,14 +501,12 @@ func (r *FeatureConsistencyJobService) logSampleResultFinalRequest(user *module.
 	}
 }
 
-// findRankConfigByAlgo resolves the rank config owning the given algo so the
-// dedicated request carries the same processor and feature lists as the online
-// scoring stage: the scene rank config first, then the general rank config.
-func (r *FeatureConsistencyJobService) findRankConfigByAlgo(scene string, context *context.RecommendContext, algoName string) recconf.RankConfig {
+// findSampleRankAlgo matches only the effective EasyRec rank and general rank configurations.
+func (r *FeatureConsistencyJobService) findSampleRankAlgo(scene string, context *context.RecommendContext, job *model.FeatureConsistencyJob) (string, recconf.RankConfig) {
 	rankConfig := r.findRankConfig(scene, context)
-	for _, name := range rankConfig.RankAlgoList {
-		if name == algoName {
-			return rankConfig
+	if rankConfig.Processor == eas.Eas_Processor_EASYREC {
+		if algoName := matchEasModelAlgoName(job, context, rankConfig.RankAlgoList); algoName != "" {
+			return algoName, rankConfig
 		}
 	}
 
@@ -551,7 +526,12 @@ func (r *FeatureConsistencyJobService) findRankConfigByAlgo(scene string, contex
 			generalRankConfig = conf
 		}
 	}
-	return generalRankConfig.RankConf
+	if generalRankConfig.RankConf.Processor == eas.Eas_Processor_EASYREC {
+		if algoName := matchEasModelAlgoName(job, context, generalRankConfig.RankConf.RankAlgoList); algoName != "" {
+			return algoName, generalRankConfig.RankConf
+		}
+	}
+	return "", recconf.RankConfig{}
 }
 
 func (r *FeatureConsistencyJobService) findRankAlgoNames(scene string, context *context.RecommendContext) []string {

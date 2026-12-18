@@ -17,6 +17,7 @@ import (
 	"github.com/alibaba/pairec/v2/service/rank"
 	"github.com/alibaba/pairec/v2/utils"
 	"github.com/alibaba/pairec/v2/utils/ast"
+	"github.com/aliyun/aliyun-pairec-config-go-sdk/v2/model"
 )
 
 type BaseGeneralRank struct {
@@ -117,21 +118,6 @@ func (r *BaseGeneralRank) doRankWithAlgo(user *module.User, items []*module.Item
 
 	userFeatures := user.MakeUserFeatures2()
 
-	// Resolve the skip_feature_reply consistency jobs once before building the
-	// scoring requests. Each matched algo carries debug_level=103 on the request the
-	// scoring fan-out already sends, so the model service writes OSS CSV during this
-	// same scoring call, collapsing the original scoring + /api/feature_reply two EAS
-	// calls into one without adding any request.
-	var skipMetaByAlgo map[string]map[string]string
-	if r.rankConfig.Processor == eas.Eas_Processor_EASYREC {
-		if skipJobs := rank.MatchSkipFeatureReplyJob(user, context, r.rankConfig.RankAlgoList); len(skipJobs) > 0 {
-			skipMetaByAlgo = make(map[string]map[string]string, len(skipJobs))
-			for algo, job := range skipJobs {
-				skipMetaByAlgo[algo] = rank.SkipFeatureReplyMeta(user, context, job)
-			}
-		}
-	}
-
 	//emptyFeatures := make(map[string]interface{}, 0)
 	/**
 	go func() {
@@ -172,6 +158,18 @@ func (r *BaseGeneralRank) doRankWithAlgo(user *module.User, items []*module.Item
 
 	if len(algoDataList) == 0 {
 		return items
+	}
+
+	var skipJobs map[string]*model.FeatureConsistencyJob
+	var skipMetaByAlgo map[string]map[string]string
+	if r.rankConfig.Processor == eas.Eas_Processor_EASYREC {
+		skipJobs = rank.MatchSkipFeatureReplyJob(user, context, r.rankConfig.RankAlgoList)
+		if len(skipJobs) > 0 {
+			skipMetaByAlgo = make(map[string]map[string]string, len(skipJobs))
+			for algo, job := range skipJobs {
+				skipMetaByAlgo[algo] = rank.SkipFeatureReplyMeta(user, context, job)
+			}
+		}
 	}
 
 	requestCh := make(chan rank.IAlgoData, len(algoDataList))
@@ -253,7 +251,7 @@ func (r *BaseGeneralRank) doRankWithAlgo(user *module.User, items []*module.Item
 		fmt.Println("general rank", items[0])
 	}
 
-	go r.featureConsistencyJobService.LogRankResult(user, items, context)
+	go r.featureConsistencyJobService.LogRankResultWithSkipJobs(user, items, context, skipJobs)
 	log.Info(fmt.Sprintf("requestId=%s\tmodule=GeneralRankWithAlgo\tcount=%d\tcost=%d", context.RecommendId, len(items), utils.CostTime(start)))
 	return items
 }

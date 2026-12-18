@@ -14,7 +14,6 @@ import (
 	"github.com/alibaba/pairec/v2/log"
 	"github.com/alibaba/pairec/v2/module"
 	"github.com/alibaba/pairec/v2/recconf"
-	"github.com/alibaba/pairec/v2/service/rank"
 	"github.com/alibaba/pairec/v2/utils"
 	"github.com/aliyun/aliyun-pairec-config-go-sdk/v2/common"
 	"github.com/aliyun/aliyun-pairec-config-go-sdk/v2/model"
@@ -26,21 +25,24 @@ type FeatureConsistencyJobService struct {
 }
 
 func (r *FeatureConsistencyJobService) LogRankResult(user *module.User, items []*module.Item, context *context.RecommendContext) {
+	r.LogRankResultWithSkipJobs(user, items, context, nil)
+}
 
+// LogRankResultWithSkipJobs reuses only the skip jobs selected by this scoring call.
+func (r *FeatureConsistencyJobService) LogRankResultWithSkipJobs(user *module.User, items []*module.Item, context *context.RecommendContext, skipJobs map[string]*model.FeatureConsistencyJob) {
 	if abtest.GetExperimentClient() != nil {
+		for _, job := range skipJobs {
+			if job.ModelType == "rank_sample" {
+				continue
+			}
+			log.Info(fmt.Sprintf("requestId=%s\tevent=logRankResultSkipFeatureReply\tname=%s", context.RecommendId, job.JobName))
+			r.logRankResultToPaiConfigServer(user, items, context, job)
+		}
+
 		scene := context.Param.GetParameter("scene").(string)
 		jobs := abtest.GetExperimentClient().GetSceneParams(scene).GetFeatureConsistencyJobs()
-
 		for _, job := range jobs {
 			if job.SkipFeatureReply {
-				// The online scoring request already carried debug_level=103, so the
-				// model service writes OSS CSV directly. Reuse the sampling decision
-				// made in the scoring path instead of re-sampling, and only backflow
-				// the online-side data. No /api/feature_reply relay, no replay log sync.
-				if rank.SkipFeatureReplyJobHit(context, job.JobId) {
-					log.Info(fmt.Sprintf("requestId=%s\tevent=logRankResultSkipFeatureReply\tname=%s", context.RecommendId, job.JobName))
-					r.logRankResultToPaiConfigServer(user, items, context, job)
-				}
 				continue
 			}
 
