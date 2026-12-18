@@ -3,6 +3,7 @@ package rank
 import (
 	"encoding/json"
 	"math"
+	"sync"
 	"testing"
 	"time"
 
@@ -240,6 +241,42 @@ func TestSkipBackflowCarriesAlgoName(t *testing.T) {
 			t.Fatalf("job %s backflow uid = %+v, want {Type:string Value:user-1}", jobID, got)
 		}
 	}
+}
+
+func TestSkipBackflowClonesAlgoScoresConcurrently(t *testing.T) {
+	previousBackflow := backflowFeatureConsistencyData
+	t.Cleanup(func() { backflowFeatureConsistencyData = previousBackflow })
+	backflowFeatureConsistencyData = func(data *model.FeatureConsistencyBackflowData) (any, error) {
+		return nil, nil
+	}
+
+	ctx := &context.RecommendContext{
+		RecommendId: "req-concurrent",
+		Param:       consistencyTestParams{"scene": "feed"},
+	}
+	service := &FeatureConsistencyJobService{}
+	user := module.NewUser("user")
+	item := module.NewItem("item-1")
+	item.AddAlgoScore("ctr", 0.5)
+	items := []*module.Item{item}
+	skipJobs := map[string]*model.FeatureConsistencyJob{"fine": consistencyTestJob(1, "model")}
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			service.logSkipFeatureReplyJobs(user, items, ctx, skipJobs)
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 100; i++ {
+			item.AddAlgoScore("dpp_relevance_score", float64(i))
+			item.IncrAlgoScore("__delta_rank__", 0.1)
+		}
+	}()
+	wg.Wait()
 }
 
 type consistencyTestParams map[string]any

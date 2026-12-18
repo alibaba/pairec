@@ -609,7 +609,7 @@ func (r *FeatureConsistencyJobService) logRankResultToPaiConfigServer(user *modu
 		itemIds = append(itemIds, itemId)
 		j, _ := json.Marshal(utils.ConvertFeatures(item.GetCloneFeatures()))
 		itemFeatures = append(itemFeatures, string(j))
-		j, _ = json.Marshal(item.GetAlgoScores())
+		j, _ = json.Marshal(item.CloneAlgoScores())
 		itemScores = append(itemScores, string(j))
 
 		if i%50 == 0 {
