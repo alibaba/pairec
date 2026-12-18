@@ -355,13 +355,7 @@ func (r *FeatureConsistencyJobService) LogRankResult(user *module.User, items []
 // LogRankResultWithSkipJobs reuses only the skip jobs selected by this scoring call.
 func (r *FeatureConsistencyJobService) LogRankResultWithSkipJobs(user *module.User, items []*module.Item, context *context.RecommendContext, skipJobs map[string]*model.FeatureConsistencyJob) {
 	if abtest.GetExperimentClient() != nil {
-		for _, job := range skipJobs {
-			if job.ModelType == "rank_sample" {
-				continue
-			}
-			log.Info(fmt.Sprintf("requestId=%s\tevent=logRankResultSkipFeatureReply\tname=%s", context.RecommendId, job.JobName))
-			r.logRankResultToPaiConfigServer(user, items, context, job)
-		}
+		r.logSkipFeatureReplyJobs(user, items, context, skipJobs)
 
 		scene := context.Param.GetParameter("scene").(string)
 		jobs := abtest.GetExperimentClient().GetSceneParams(scene).GetFeatureConsistencyJobs()
@@ -375,6 +369,20 @@ func (r *FeatureConsistencyJobService) LogRankResultWithSkipJobs(user *module.Us
 				r.logRankResultToPaiConfigServer(user, items, context, job)
 			}
 		}
+	}
+}
+
+// logSkipFeatureReplyJobs backflows the online-side data of the selected skip jobs.
+// The algo name must travel in user features: skip mode has no relay reply, and the
+// server parses the algo name from the backflow record's _algo_ field.
+func (r *FeatureConsistencyJobService) logSkipFeatureReplyJobs(user *module.User, items []*module.Item, context *context.RecommendContext, skipJobs map[string]*model.FeatureConsistencyJob) {
+	for algoName, job := range skipJobs {
+		if job.ModelType == "rank_sample" {
+			continue
+		}
+		user.AddProperty("_algo_", algoName)
+		log.Info(fmt.Sprintf("requestId=%s\tevent=logRankResultSkipFeatureReply\tname=%s", context.RecommendId, job.JobName))
+		r.logRankResultToPaiConfigServer(user, items, context, job)
 	}
 }
 
