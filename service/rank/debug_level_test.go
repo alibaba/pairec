@@ -1,6 +1,7 @@
 package rank
 
 import (
+	"encoding/json"
 	"math"
 	"testing"
 	"time"
@@ -186,21 +187,58 @@ func TestSkipRankSampleScoringModeDoesNotBackflow(t *testing.T) {
 }
 
 func TestSkipBackflowCarriesAlgoName(t *testing.T) {
-	ctx := &context.RecommendContext{Param: consistencyTestParams{"scene": "feed"}}
+	previousBackflow := backflowFeatureConsistencyData
+	t.Cleanup(func() { backflowFeatureConsistencyData = previousBackflow })
+
+	records := make(map[string]model.FeatureConsistencyBackflowData)
+	backflowFeatureConsistencyData = func(data *model.FeatureConsistencyBackflowData) (any, error) {
+		records[data.FeatureConsistencyCheckJobConfigId] = *data
+		return nil, nil
+	}
+
+	ctx := &context.RecommendContext{
+		RecommendId: "req-1",
+		Param:       consistencyTestParams{"scene": "feed"},
+	}
 	service := &FeatureConsistencyJobService{}
 
 	user := module.NewUser("user")
-	service.logSkipFeatureReplyJobs(user, nil, ctx, map[string]*model.FeatureConsistencyJob{"fine": consistencyTestJob(1, "model")})
-	if got := user.MakeUserFeatures2()["_algo_"]; got != "fine" {
-		t.Fatalf("skip backflow _algo_ = %v, want fine", got)
+	user.AddProperty("uid", "user-1")
+	items := []*module.Item{module.NewItem("item-1")}
+
+	sample := consistencyTestJob(3, "sample_model")
+	sample.ModelType = "rank_sample"
+	service.logSkipFeatureReplyJobs(user, items, ctx, map[string]*model.FeatureConsistencyJob{
+		"fine_a": consistencyTestJob(1, "model_a"),
+		"fine_b": consistencyTestJob(2, "model_b"),
+		"sample": sample,
+	})
+
+	if len(records) != 2 {
+		t.Fatalf("backflow records count = %d, want 2 (rank_sample must not backflow): %+v", len(records), records)
+	}
+	if got := user.MakeUserFeatures2()["_algo_"]; got != nil {
+		t.Fatalf("shared user must not be mutated with _algo_: %v", got)
 	}
 
-	sampleUser := module.NewUser("user")
-	sample := consistencyTestJob(2, "model")
-	sample.ModelType = "rank_sample"
-	service.logSkipFeatureReplyJobs(sampleUser, nil, ctx, map[string]*model.FeatureConsistencyJob{"fine": sample})
-	if got := sampleUser.MakeUserFeatures2()["_algo_"]; got != nil {
-		t.Fatalf("skip sample must not backflow or stamp _algo_: %v", got)
+	for jobID, wantAlgo := range map[string]string{"1": "fine_a", "2": "fine_b"} {
+		rec, ok := records[jobID]
+		if !ok {
+			t.Fatalf("missing backflow record for job %s", jobID)
+		}
+		var userFeatures map[string]struct {
+			Type  string `json:"type"`
+			Value any    `json:"value"`
+		}
+		if err := json.Unmarshal([]byte(rec.UserFeatures), &userFeatures); err != nil {
+			t.Fatalf("unmarshal UserFeatures for job %s failed: %v", jobID, err)
+		}
+		if got := userFeatures["_algo_"]; got.Type != "string" || got.Value != wantAlgo {
+			t.Fatalf("job %s backflow _algo_ = %+v, want {Type:string Value:%s}", jobID, got, wantAlgo)
+		}
+		if got := userFeatures["uid"]; got.Type != "string" || got.Value != "user-1" {
+			t.Fatalf("job %s backflow uid = %+v, want {Type:string Value:user-1}", jobID, got)
+		}
 	}
 }
 
