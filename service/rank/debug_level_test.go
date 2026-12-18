@@ -185,6 +185,25 @@ func TestSkipRankSampleScoringModeDoesNotBackflow(t *testing.T) {
 	}
 }
 
+func TestSkipBackflowCarriesAlgoName(t *testing.T) {
+	ctx := &context.RecommendContext{Param: consistencyTestParams{"scene": "feed"}}
+	service := &FeatureConsistencyJobService{}
+
+	user := module.NewUser("user")
+	service.logSkipFeatureReplyJobs(user, nil, ctx, map[string]*model.FeatureConsistencyJob{"fine": consistencyTestJob(1, "model")})
+	if got := user.MakeUserFeatures2()["_algo_"]; got != "fine" {
+		t.Fatalf("skip backflow _algo_ = %v, want fine", got)
+	}
+
+	sampleUser := module.NewUser("user")
+	sample := consistencyTestJob(2, "model")
+	sample.ModelType = "rank_sample"
+	service.logSkipFeatureReplyJobs(sampleUser, nil, ctx, map[string]*model.FeatureConsistencyJob{"fine": sample})
+	if got := sampleUser.MakeUserFeatures2()["_algo_"]; got != nil {
+		t.Fatalf("skip sample must not backflow or stamp _algo_: %v", got)
+	}
+}
+
 type consistencyTestParams map[string]any
 
 func (p consistencyTestParams) GetParameter(name string) any { return p[name] }
