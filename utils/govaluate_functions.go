@@ -10,6 +10,7 @@ import (
 	"github.com/Knetic/govaluate"
 	"github.com/cespare/xxhash/v2"
 	"github.com/expr-lang/expr"
+	"github.com/golang/geo/s1"
 	"github.com/golang/geo/s2"
 	"github.com/mmcloughlin/geohash"
 	"github.com/spaolacci/murmur3"
@@ -171,6 +172,7 @@ var (
 
 			return result, nil
 		},
+		"s2CellCovering": s2CellCovering,
 		"geoHash": func(arguments ...interface{}) (interface{}, error) {
 			if len(arguments) < 2 {
 				return "", errors.New("args must have lat and lng params")
@@ -303,6 +305,65 @@ var (
 		},
 	}
 )
+
+func s2CellCovering(args ...interface{}) (interface{}, error) {
+	const maxCells = 256
+	if len(args) != 4 {
+		return nil, errors.New("s2CellCovering: expects latitude, longitude, radiusKm, and level")
+	}
+	invalid := math.NaN()
+	lat, lng := ToFloat(args[0], invalid), ToFloat(args[1], invalid)
+	radiusKm, level := ToFloat(args[2], invalid), ToFloat(args[3], invalid)
+	if !(lat >= -90 && lat <= 90) {
+		return nil, errors.New("s2CellCovering: latitude must be in [-90, 90]")
+	}
+	if !(lng >= -180 && lng <= 180) {
+		return nil, errors.New("s2CellCovering: longitude must be in [-180, 180]")
+	}
+	if !(radiusKm >= 0) || math.IsInf(radiusKm, 1) {
+		return nil, errors.New("s2CellCovering: radiusKm must be finite and non-negative")
+	}
+	if !(level >= 0 && level <= s2.MaxLevel && math.Trunc(level) == level) {
+		return nil, fmt.Errorf("s2CellCovering: level must be an integer in [0, %d]", s2.MaxLevel)
+	}
+
+	ll := s2.LatLngFromDegrees(lat, lng)
+	targetLevel := int(level)
+	if radiusKm == 0 {
+		return []int{int(s2.CellIDFromLatLng(ll).Parent(targetLevel))}, nil
+	}
+	// Round outward by about six micrometers so seam rounding cannot prune touching cells.
+	const boundaryToleranceRad = 1e-12
+	region := s2.CapFromCenterAngle(s2.PointFromLatLng(ll), s1.Angle(radiusKm/earthRadiusKm+boundaryToleranceRad))
+
+	// Descend only into intersecting cells, checking the limit before materializing a full covering.
+	var cells []int
+	var collect func(s2.CellID, int) bool
+	collect = func(id s2.CellID, depth int) bool {
+		if !region.IntersectsCell(s2.CellFromCellID(id)) {
+			return true
+		}
+		if depth == targetLevel {
+			if len(cells) == maxCells {
+				return false
+			}
+			cells = append(cells, int(id))
+			return true
+		}
+		for _, child := range id.Children() {
+			if !collect(child, depth+1) {
+				return false
+			}
+		}
+		return true
+	}
+	for face := 0; face < s2.NumFaces; face++ {
+		if !collect(s2.CellIDFromFace(face), 0) {
+			return nil, fmt.Errorf("s2CellCovering: covering exceeds %d cells at level %d", maxCells, targetLevel)
+		}
+	}
+	return cells, nil
+}
 
 // findMax is a helper that iterates through a slice to find the maximum value and its index.
 // This avoids code duplication between argmax and max_value.

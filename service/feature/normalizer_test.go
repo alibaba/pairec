@@ -3,6 +3,7 @@ package feature
 import (
 	"fmt"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -63,6 +64,106 @@ func TestExpressionNormalizer(t *testing.T) {
 	normalizer = NewExpressionNormalizer("a")
 	str = normalizer.Apply(map[string]interface{}{})
 	t.Log(str)
+}
+
+func TestS2CellCoveringNormalizers(t *testing.T) {
+	params := map[string]interface{}{"lat": 37.7749, "lng": -122.4194, "radius": 0.0}
+	ll := s2.LatLngFromDegrees(37.7749, -122.4194)
+	want := []int{int(s2.CellIDFromLatLng(ll).Parent(9))}
+	const expression = "s2CellCovering(lat, lng, radius, 9)"
+	for _, tt := range []struct {
+		name       string
+		normalizer interface{ Apply(interface{}) interface{} }
+	}{
+		{"expression", NewExpressionNormalizer(expression)},
+		{"expr", NewExprNormalizer(expression)},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := tt.normalizer.Apply(params)
+			if cells, ok := got.([]int); !ok || !slices.Equal(cells, want) {
+				t.Fatalf("got %v (%T), want %v", got, got, want)
+			}
+		})
+	}
+
+	params["radius"] = 2.0
+	got := NewExprNormalizer("join(map(s2CellCovering(lat, lng, radius, 9), {string(#)}), ',')").Apply(params)
+	if keys, ok := got.(string); !ok || keys == "" || !slices.Contains(strings.Split(keys, ","), fmt.Sprint(want[0])) {
+		t.Fatalf("got trigger keys %v, want keys containing %v", got, want[0])
+	}
+}
+
+func TestS2CellCoveringFixedLevel(t *testing.T) {
+	fn := utils.GovaluateFunctions()["s2CellCovering"]
+	if fn == nil {
+		t.Fatal("s2CellCovering is not registered")
+	}
+	const lat, lng, radiusKm, level = 5.0, 179.5, 1000.0, 4
+	got, err := fn(lat, lng, radiusKm, level)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Compare with an exhaustive scan at a coarse level for a circle crossing the antimeridian.
+	center := s2.PointFromLatLng(s2.LatLngFromDegrees(lat, lng))
+	region := s2.CapFromCenterAngle(center, radiusKm/6371)
+	var want []int
+	for face := 0; face < s2.NumFaces; face++ {
+		root := s2.CellIDFromFace(face)
+		for id, end := root.ChildBeginAtLevel(level), root.ChildEndAtLevel(level); id != end; id = id.Next() {
+			if region.IntersectsCell(s2.CellFromCellID(id)) {
+				want = append(want, int(id))
+			}
+		}
+	}
+	if cells, ok := got.([]int); !ok || !slices.Equal(cells, want) || len(cells) <= 1 {
+		t.Fatalf("got %v, want multiple fixed-level cells %v", got, want)
+	}
+}
+
+func TestS2CellCoveringFaceBoundary(t *testing.T) {
+	fn := utils.GovaluateFunctions()["s2CellCovering"]
+	// The circle reaches the seam at longitude 45°, where two face-1 cells meet.
+	got, err := fn(0, 0.5, 4948.1742356828645, 1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cells := got.([]int)
+	faceChildren := s2.CellIDFromFace(1).Children()
+	for _, id := range []s2.CellID{faceChildren[0], faceChildren[3]} {
+		if !slices.Contains(cells, int(id)) {
+			t.Errorf("covering %v misses boundary cell %v", cells, id)
+		}
+	}
+}
+
+func TestS2CellCoveringErrors(t *testing.T) {
+	fn := utils.GovaluateFunctions()["s2CellCovering"]
+	if fn == nil {
+		t.Fatal("s2CellCovering is not registered")
+	}
+	for _, tt := range []struct {
+		name string
+		args []interface{}
+		want string
+	}{
+		{"missing level", []interface{}{0, 0, 1}, "expects"},
+		{"invalid latitude", []interface{}{91, 0, 1, 9}, "latitude"},
+		{"missing latitude value", []interface{}{nil, 0, 1, 9}, "latitude"},
+		{"invalid longitude", []interface{}{0, 181, 1, 9}, "longitude"},
+		{"negative radius", []interface{}{0, 0, -1, 9}, "radius"},
+		{"non-finite radius", []interface{}{0, 0, math.Inf(1), 9}, "radius"},
+		{"invalid radius type", []interface{}{0, 0, "bad", 9}, "radius"},
+		{"fractional level", []interface{}{0, 0, 1, 9.5}, "level"},
+		{"level out of range", []interface{}{0, 0, 1, 31}, "level"},
+		{"too many cells", []interface{}{0, 0, 1, 30}, "256"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got, err := fn(tt.args...); err == nil || !strings.Contains(err.Error(), tt.want) || got != nil {
+				t.Fatalf("got (%v, %v), want no cells and an error containing %q", got, err, tt.want)
+			}
+		})
+	}
 }
 
 func TestCreateMonthNormalizer(t *testing.T) {
